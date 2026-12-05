@@ -1,0 +1,5 @@
+node_modules/
+release/
+*.log
+# personal prompt libraries stay local
+/references/

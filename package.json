@@ -1,0 +1,55 @@
+{
+  "name": "light-record-studio",
+  "productName": "빛의 기록 Studio",
+  "version": "2.1.0",
+  "description": "OpenAI GPT Image 2.6 데스크톱 이미지 생성 스튜디오 (Electron) — 직접 입력, MD 일괄 생성, API 잔액 추적",
+  "author": "Light Record",
+  "private": true,
+  "type": "module",
+  "main": "src/main/main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/engine.test.mjs",
+    "smoke": "electron . --smoke",
+    "build": "electron-builder --win dir --x64"
+  },
+  "dependencies": {
+    "sharp": "^0.34.5"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "local.lightrecord.studio",
+    "productName": "빛의 기록 Studio",
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/sharp/**",
+      "node_modules/@img/**"
+    ],
+    "files": [
+      "package.json",
+      "src/**/*",
+      "references/*.md",
+      "build/icon.png",
+      "!**/*.test.*"
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.ico",
+      "signExecutable": false,
+      "executableName": "Light Record Studio"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cokeinthebox/light-record-studio.git"
+  }
+}
