@@ -1,8 +1,8 @@
 {
   "name": "light-record-studio",
   "productName": "빛의 기록 Studio",
-  "version": "2.1.0",
-  "description": "OpenAI GPT Image 2.6 데스크톱 이미지 생성 스튜디오 (Electron) — 직접 입력, MD 일괄 생성, API 잔액 추적",
+  "version": "2.2.0",
+  "description": "GPT Image · Nano Banana · FLUX · Seedream 이미지 생성 데스크톱 스튜디오 (Electron) — 직접 입력, MD 일괄 생성, API 잔액 추적",
   "author": "Light Record",
   "private": true,
   "type": "module",

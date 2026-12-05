@@ -62,7 +62,10 @@
             <div class="prompt-foot"><input id="title" name="title" placeholder="작업 이름 (선택)" maxlength="120"><span class="num dim" id="char-count">0</span></div>
           </div>
 
-          <fieldset class="field"><legend>모델 <span class="hint">GPT Image 2.6</span></legend><div class="model-cards" id="models"></div></fieldset>
+          <fieldset class="field"><legend>모델 <span class="hint" id="model-hint"></span></legend>
+            <div class="provider-tabs" id="provider-tabs" role="tablist" aria-label="서비스"></div>
+            <div class="model-cards" id="models"></div>
+            <p class="more-models" id="more-models" hidden>Google Nano Banana, FLUX, Seedream 같은 다른 모델은 <button type="button" class="link" data-view="settings">설정</button>에서 해당 서비스 키를 넣으면 나타납니다.</p></fieldset>
           <fieldset class="field"><legend>비율</legend>
             <div class="seg" role="radiogroup">
               <label><input type="radio" name="size" value="1024x1536" checked><span><i class="ar ar-portrait"></i>세로</span></label>
@@ -70,14 +73,14 @@
               <label><input type="radio" name="size" value="1536x1024"><span><i class="ar ar-land"></i>가로</span></label>
               <label><input type="radio" name="size" value="auto"><span>자동</span></label>
             </div></fieldset>
-          <fieldset class="field"><legend>품질</legend>
+          <fieldset class="field" id="f-quality"><legend>품질 <span class="hint" id="quality-hint"></span></legend>
             <div class="seg" role="radiogroup">
               <label><input type="radio" name="quality" value="low"><span>Low</span></label>
               <label><input type="radio" name="quality" value="medium" checked><span>Medium</span></label>
               <label><input type="radio" name="quality" value="high"><span>High</span></label>
               <label><input type="radio" name="quality" value="auto"><span>자동</span></label>
             </div></fieldset>
-          <fieldset class="field"><legend>기획 깊이 <span class="hint" title="렌더링 전 모델이 장면을 얼마나 계획할지 정합니다. 추가 요금은 없고 높을수록 느려질 수 있습니다.">complexity · 추가 요금 없음</span></legend>
+          <fieldset class="field" id="f-complexity"><legend>기획 깊이 <span class="hint" title="렌더링 전 모델이 장면을 얼마나 계획할지 정합니다. 추가 요금은 없고 높을수록 느려질 수 있습니다.">complexity · 추가 요금 없음</span></legend>
             <div class="seg" role="radiogroup">
               <label><input type="radio" name="complexity" value="" checked><span>기본</span></label>
               <label><input type="radio" name="complexity" value="low"><span>Low</span></label>
@@ -85,8 +88,8 @@
               <label><input type="radio" name="complexity" value="high"><span>High</span></label>
             </div></fieldset>
           <div class="field-row">
-            <label class="mini-field">형식<select name="output_format"><option value="png">PNG</option><option value="webp">WebP</option><option value="jpeg">JPEG</option></select></label>
-            <label class="mini-field">배경<select name="background"><option value="opaque">일반</option><option value="transparent">투명</option><option value="auto">자동</option></select></label>
+            <label class="mini-field" id="f-format">형식<select name="output_format"><option value="png">PNG</option><option value="webp">WebP</option><option value="jpeg">JPEG</option></select></label>
+            <label class="mini-field" id="f-background">배경<select name="background"><option value="opaque">일반</option><option value="transparent">투명</option><option value="auto">자동</option></select></label>
             <div class="mini-field">장수<div class="stepper"><button type="button" data-step="-1" aria-label="줄이기">−</button><output class="num" id="count">1</output><button type="button" data-step="1" aria-label="늘리기">+</button></div></div>
           </div>
         </div>
@@ -169,6 +172,26 @@
           <div class="model-list" id="model-list"></div>
         </article>
         <article class="card">
+          <h2>Google Gemini 연결 <span class="tag">Nano Banana</span></h2>
+          <p class="muted">Google AI Studio API 키(<code>AIza…</code>)를 넣으면 Nano Banana 2.1, 2, 2 Lite, Pro를 쓸 수 있습니다. 비용은 Google 계정에서 따로 청구됩니다. 무료 등급에서는 이미지 생성이 되지 않습니다.</p>
+          <p class="status-line" id="google-status"></p>
+          <form class="inline-form" id="google-form"><input type="password" id="google-input" placeholder="AIza… 붙여넣기" autocomplete="off" spellcheck="false"><button class="primary sm" type="submit">저장</button></form>
+          <div class="btn-row"><button class="ghost sm" data-provider-link="google:keys"><svg><use href="#i-open"/></svg>키 만들기</button><button class="ghost sm" data-provider-link="google:usage"><svg><use href="#i-open"/></svg>사용량</button><button class="ghost sm danger-text" data-provider-clear="google">연결 해제</button></div>
+        </article>
+        <article class="card">
+          <h2>fal.ai 연결 <span class="tag">FLUX · Seedream 외</span></h2>
+          <p class="muted">fal 키 하나로 FLUX, Seedream, Nano Banana 등 여러 회사 모델을 쓸 수 있습니다. 처음 연결하면 추천 모델 4개(Nano Banana 2, Seedream 5.5, FLUX.2 Pro, Qwen Image 3)를 추가하고, 아래에서 더 검색해 넣을 수 있습니다.</p>
+          <p class="status-line" id="fal-status"></p>
+          <form class="inline-form" id="fal-form"><input type="password" id="fal-input" placeholder="fal API 키 붙여넣기" autocomplete="off" spellcheck="false"><button class="primary sm" type="submit">저장</button></form>
+          <div class="btn-row"><button class="ghost sm" data-provider-link="fal:keys"><svg><use href="#i-open"/></svg>키 만들기</button><button class="ghost sm" data-provider-link="fal:usage"><svg><use href="#i-open"/></svg>크레딧</button><button class="ghost sm" id="fal-prices">가격 새로고침</button><button class="ghost sm danger-text" data-provider-clear="fal">연결 해제</button></div>
+        </article>
+        <article class="card wide" id="fal-card" hidden>
+          <h2>fal 모델 <span class="tag" id="fal-count"></span></h2>
+          <div class="fal-models" id="fal-models"></div>
+          <form class="inline-form" id="fal-search-form"><input type="search" id="fal-search" placeholder="모델 검색 (예: flux, seedream, recraft, ideogram) 또는 엔드포인트 ID"><button class="ghost sm" type="submit">검색</button></form>
+          <div class="fal-results" id="fal-results"></div>
+        </article>
+        <article class="card">
           <h2>잔액 추적</h2>
           <p class="muted">OpenAI는 일반 API 키로 잔액을 알려주지 않습니다. 결제 페이지의 <b>Credit balance</b>를 한 번 입력하면, 그 뒤로는 생성할 때마다 API가 알려준 실제 사용 토큰으로 비용을 계산해 차감합니다.</p>
           <form class="inline-form" id="balance-form"><span class="prefix">$</span><input id="balance-input" inputmode="decimal" placeholder="예: 25.00"><button class="primary sm" type="submit">기준 잔액 저장</button></form>
@@ -189,9 +212,9 @@
           <div class="btn-row"><button class="ghost sm" id="open-storage"><svg><use href="#i-folder"/></svg>폴더 열기</button><button class="ghost sm" id="choose-storage">위치 변경</button></div>
         </article>
         <article class="card wide">
-          <h2>GPT Image 2.6 요금 기준 <span class="tag">100만 토큰당 USD</span></h2>
+          <h2>GPT Image 요금 기준 <span class="tag">100만 토큰당 USD</span></h2>
           <div class="price-table" id="price-table"></div>
-          <p class="muted small">Sunburst와 Flare는 같은 단가입니다. 같은 품질이라도 모델마다 출력 토큰 수가 달라 실제 장당 비용은 달라질 수 있습니다. 예상 비용은 이 앱에서 같은 설정으로 만든 최근 결과의 평균입니다.</p>
+          <p class="muted small">GPT Image 2·2.5·2.6, Sunburst와 Flare 모두 같은 단가입니다. Google과 fal 모델은 장당(또는 메가픽셀당) 가격으로 계산합니다. 같은 품질이라도 모델마다 출력 토큰 수가 달라 실제 장당 비용은 달라질 수 있습니다. 예상 비용은 이 앱에서 같은 설정으로 만든 최근 결과의 평균입니다.</p>
         </article>
       </div>
     </section>

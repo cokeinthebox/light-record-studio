@@ -370,3 +370,30 @@ img.broken{visibility:hidden}
 .batch-settings .bs-est strong{font-size:18px;color:var(--font-01)}
 .rail-btn span{white-space:nowrap;letter-spacing:-.02em;font-size:11.5px}
 body{word-break:keep-all;overflow-wrap:anywhere}
+
+/* Providers: tabs above the model cards, dimmed options a model ignores */
+.provider-tabs{display:flex;gap:4px;padding:4px;margin-bottom:var(--s12);border-radius:var(--radius-pill);background:var(--bg-dark-03)}
+.provider-tabs button{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;height:32px;border-radius:var(--radius-pill);font-size:13px;font-weight:600;color:var(--font-04);transition:background 160ms ease,color 160ms ease}
+.provider-tabs button:hover{color:var(--font-01)}
+.provider-tabs button[aria-selected=true]{background:var(--bg-dark-05);color:var(--font-01)}
+.provider-tabs em{font-style:normal;font-size:11px;color:var(--font-06)}
+.model-card small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.more-models{margin-top:var(--s12);font-size:12px;line-height:18px;color:var(--font-05)}
+.more-models .link{font-size:inherit;color:var(--key-primary);font-weight:600}
+.field.na,.mini-field.na{opacity:.38}
+.field.na .seg,.mini-field.na select{pointer-events:none}
+.field .hint:empty{display:none}
+
+/* fal model manager */
+.fal-models,.fal-results{display:flex;flex-direction:column;gap:6px;margin:var(--s12) 0}
+.fal-results:empty{display:none}
+.fal-row{display:grid;grid-template-columns:1fr auto auto;align-items:center;gap:var(--s16);padding:10px var(--s16);border-radius:var(--radius-3);background:var(--bg-dark-04)}
+.fal-row b{display:block;font-size:14px;color:var(--font-01)}
+.fal-row small{display:block;font-size:12px;color:var(--font-05);margin-top:2px}
+.fal-row .dim{font-size:12px;color:var(--font-05)}
+.model-cards{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.model-card{min-width:0}
+.composer-scroll{min-width:0}
+.composer-scroll>*{min-width:0}
+.model-card small{white-space:normal;overflow:visible;line-height:17px}
+.model-card b{padding-right:24px;overflow-wrap:anywhere}

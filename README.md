@@ -1,6 +1,16 @@
 # 빛의 기록 Studio
 
-OpenAI **GPT Image 2.6**(`gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`)으로 이미지를 만드는 Windows 데스크톱 앱입니다. 본인 OpenAI API 키만 넣으면 바로 사용할 수 있습니다.
+OpenAI **GPT Image**를 중심으로 Google **Nano Banana**, fal.ai의 **FLUX·Seedream·Qwen Image** 등 여러 이미지 모델을 한 화면에서 쓰는 Windows 데스크톱 앱입니다. 본인 API 키만 넣으면 바로 사용할 수 있습니다.
+
+## 지원 모델
+
+| 서비스 | 필요한 키 | 모델 |
+| --- | --- | --- |
+| OpenAI | `sk-…` ([발급](https://platform.openai.com/api-keys)) | GPT Image 2.6 Sunburst·Flare, 2.5 Sunburst·Flare, GPT Image 2 (키로 쓸 수 있는 것만 자동 표시) |
+| Google Gemini | `AIza…` ([AI Studio](https://aistudio.google.com/apikey)) | Nano Banana 2.1, Nano Banana 2, 2 Lite, Pro |
+| fal.ai | fal 키 ([발급](https://fal.ai/dashboard/keys)) | 처음 연결 시 Nano Banana 2, Seedream 5.5, FLUX.2 Pro, Qwen Image 3을 추가하고, 설정에서 fal의 텍스트→이미지 모델을 검색해 더 넣을 수 있습니다 |
+
+키는 설정 화면에서 서비스별로 넣습니다. 모델이 받지 않는 옵션(예: 기획 깊이는 GPT Image 2.6 전용, 배경 투명은 OpenAI 전용)은 흐리게 표시되고 요청에서 빠집니다. Google 모델의 품질은 해상도로 바뀝니다(Low·Medium = 1K, High = 2K). 상단 **API 잔액**은 OpenAI 잔액만 추적하고, Google·fal 사용액은 잔액 팝업에 따로 보여줍니다.
 
 ## 설치
 

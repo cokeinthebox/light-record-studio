@@ -6,17 +6,17 @@ import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
 import sharp from 'sharp';
 import {importedPrompts, feedImports, recoverImports, resumeImports} from './imports.mjs';
+import {OPENAI_API, OPENAI_INFO, OPENAI_DEFAULT, OPENAI_PATTERN, GEMINI_MODELS, PROVIDERS, ADAPTERS, HttpError, providerOf, modelSlug, capsOf, geminiResolution, redact} from './providers.mjs';
 
-export const API = 'https://api.openai.com/v1';
-// Only the GPT Image 2.6 family is offered. The live list from /v1/models replaces this when it loads.
-export const FALLBACK_MODELS = ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare'];
-export const MODEL_PATTERN = /^gpt-image-2\.6(?:-[a-z]+)?$/;
+export const API = OPENAI_API;
+// OpenAI models offered before /v1/models answers; the live list replaces this when it loads.
+export const FALLBACK_MODELS = [...OPENAI_DEFAULT];
 export const SIZES = ['1024x1536', '1024x1024', '1536x1024', 'auto'];
 export const QUALITIES = ['low', 'medium', 'high', 'auto'];
 export const COMPLEXITIES = ['low', 'medium', 'high'];
 export const FORMATS = ['png', 'webp', 'jpeg'];
 export const BACKGROUNDS = ['opaque', 'transparent', 'auto'];
-// USD per 1M tokens, GPT Image 2.6 (sunburst and flare share one price list).
+// USD per 1M tokens for the GPT Image family (2, 2.5 and 2.6 share one price list).
 export const PRICES = {text: 5, textCached: 1.25, image: 8, imageCached: 2, output: 30};
 
 const now = () => new Date().toISOString();
@@ -50,7 +50,8 @@ export function parseReferencePrompts(text) {
     .map(m => ({id: Number(m[1]), title: m[2].trim(), prompt: m[3].trim()}));
 }
 
-export function validate(input, models = FALLBACK_MODELS) {
+// Checks composer input and keeps only the options the chosen model understands.
+export function validate(input, models = FALLBACK_MODELS, falInfo = () => null) {
   const settings = {
     model: input.model || models[0],
     size: input.size || SIZES[0],
@@ -60,12 +61,24 @@ export function validate(input, models = FALLBACK_MODELS) {
     n: 1,
   };
   if (input.complexity) settings.complexity = input.complexity;
-  if (!MODEL_PATTERN.test(settings.model)) throw Error('GPT Image 2.6 모델만 사용할 수 있습니다.');
+  const provider = providerOf(settings.model);
+  if (!models.includes(settings.model)) {
+    if (provider === 'openai' && !OPENAI_PATTERN.test(settings.model)) throw Error('지원하지 않는 모델입니다.');
+    if (provider === 'openai') throw Error(settings.model + ' 모델을 이 API 키로 사용할 수 없습니다.');
+    throw Error(PROVIDERS[provider].label + ' 키를 설정에서 연결해야 이 모델을 사용할 수 있습니다.');
+  }
   if (!SIZES.includes(settings.size)) throw Error('지원하지 않는 이미지 크기입니다.');
   if (!QUALITIES.includes(settings.quality)) throw Error('지원하지 않는 품질입니다.');
   if (settings.complexity && !COMPLEXITIES.includes(settings.complexity)) throw Error('지원하지 않는 기획 깊이입니다.');
   if (!FORMATS.includes(settings.output_format)) throw Error('지원하지 않는 파일 형식입니다.');
   if (!BACKGROUNDS.includes(settings.background)) throw Error('지원하지 않는 배경 설정입니다.');
+  const caps = capsOf(settings.model, falInfo(settings.model));
+  if (!caps.complexity) delete settings.complexity;
+  if (!caps.background) delete settings.background;
+  if (!caps.quality) delete settings.quality;
+  if (provider !== 'openai') delete settings.n;
+  if (!caps.formats.length) delete settings.output_format;
+  else if (!caps.formats.includes(settings.output_format)) settings.output_format = caps.formats[0];
   if (settings.background === 'transparent' && settings.output_format === 'jpeg') throw Error('투명 배경은 PNG 또는 WebP를 선택하세요.');
   return settings;
 }
@@ -74,18 +87,21 @@ const sameSettings = (a, b) => {
   const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
   return [...keys].every(k => a?.[k] === b?.[k]);
 };
-const redact = text => String(text || '').replace(/sk-[A-Za-z0-9_-]{8,}/g, 'sk-***').slice(0, 300);
+const MIME_EXT = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp'};
 
 export class Studio {
-  constructor({root, appRoot, fetcher = fetch, keyReader, onChange = () => {}, organize = true}) {
+  // keyFor(provider) returns that provider's key or null; keyReader is the OpenAI key reader (throws when missing).
+  constructor({root, appRoot, fetcher = fetch, keyReader, keyFor, falModels = () => [], onChange = () => {}, organize = true}) {
     if (!root) throw Error('저장 위치가 지정되지 않았습니다.');
     this.root = path.resolve(root);
     this.appRoot = appRoot;
     this.fetcher = fetcher;
     this.keyReader = keyReader;
+    this.keyFor = keyFor || (provider => { if (provider !== 'openai') return null; try { return keyReader(); } catch { return null; } });
+    this.falModels = falModels;
     this.onChange = onChange;
     this.organize = organize;
-    this.models = [...FALLBACK_MODELS];
+    this.openaiModels = [...FALLBACK_MODELS];
     this.dir = path.join(this.root, 'data/openai-image-studio');
     fs.mkdirSync(this.dir, {recursive: true});
     this.busy = false;
@@ -137,16 +153,35 @@ export class Studio {
     const response = await this.fetcher(API + '/models', {headers: {Authorization: 'Bearer ' + this.keyReader()}, signal: AbortSignal.timeout(30000)});
     if (!response.ok) throw Error(response.status === 401 ? 'API 키 인증에 실패했습니다.' : 'API 연결 확인 실패 (HTTP ' + response.status + ').');
     const data = await response.json();
-    const found = (data.data || []).map(m => m.id).filter(id => MODEL_PATTERN.test(id));
-    if (found.length) this.models = FALLBACK_MODELS.filter(id => found.includes(id)).concat(found.filter(id => !FALLBACK_MODELS.includes(id)));
+    const found = (data.data || []).map(m => m.id).filter(id => OPENAI_PATTERN.test(id));
+    if (found.length) this.openaiModels = FALLBACK_MODELS.filter(id => found.includes(id)).concat(found.filter(id => !FALLBACK_MODELS.includes(id)).sort().reverse());
     this.changed();
-    return {models: this.models, checkedAt: now()};
+    return {models: this.openaiModels, checkedAt: now()};
   }
+
+  hasKey(provider) { try { return !!this.keyFor(provider); } catch { return false; } }
+  requireKey(model) {
+    const provider = providerOf(model);
+    if (provider === 'openai') return this.keyReader();
+    const key = this.keyFor(provider);
+    if (!key) throw Error(PROVIDERS[provider].label + ' API 키가 연결되지 않았습니다. 설정에서 키를 입력하세요.');
+    return key;
+  }
+  falInfo(model) { return this.falModels().find(m => m.id === model) || null; }
+  // Every model the connected keys can use, grouped by provider, with the options each one takes.
+  modelCatalog() {
+    const list = this.openaiModels.map(id => ({id, provider: 'openai', label: OPENAI_INFO[id]?.[0] || id, desc: OPENAI_INFO[id]?.[1] || 'OpenAI'}));
+    if (this.hasKey('google')) list.push(...Object.entries(GEMINI_MODELS).map(([id, m]) => ({id: 'google:' + id, provider: 'google', label: m.label, desc: m.desc + ' · 1K ' + '$' + m.sizes['1K']})));
+    if (this.hasKey('fal')) list.push(...this.falModels().map(m => ({id: m.id, provider: 'fal', label: m.label, desc: m.price ? `$${m.price.unit_price} / ${m.price.unit}` : m.endpoint})));
+    return list.map(m => ({...m, caps: capsOf(m.id, this.falInfo(m.id))}));
+  }
+  get models() { return this.modelCatalog().map(m => m.id); }
+  validate(input) { return validate(input, this.models, id => this.falInfo(id)); }
 
   enqueue(input) {
     if (this.blocked) throw Error(this.blockReason || '대기열이 정지되어 있습니다. 재개한 뒤 다시 시도하세요.');
-    this.keyReader();
-    const settings = validate(input, this.models);
+    const settings = this.validate(input);
+    this.requireKey(settings.model);
     const source = input.promptId ? this.prompts.find(p => p.id === Number(input.promptId)) : null;
     if (input.promptId && !source) throw Error('프롬프트 번호를 확인하세요.');
     const prompt = (input.prompt ?? source?.prompt ?? '').trim();
@@ -163,7 +198,7 @@ export class Studio {
       promptId: source?.id || null, sourceNumber: source?.sourceNumber || source?.id || null, sourceFile: source?.sourceFile || null,
       importBatchId: input.importBatchId || null, personNumber, settings,
       fingerprint: crypto.createHash('sha256').update(JSON.stringify({prompt, settings, personNumber})).digest('hex'),
-      producer: 'OpenAI API', endpoint: API + '/images/generations',
+      provider: providerOf(settings.model), producer: PROVIDERS[providerOf(settings.model)].label + ' API',
     };
     this.save(job);
     setImmediate(() => this.pump());
@@ -209,45 +244,36 @@ export class Studio {
   async run(job) {
     job.status = 'running'; job.startedAt = now(); this.save(job);
     let received = false;
+    const provider = job.provider || providerOf(job.settings.model);
+    const label = PROVIDERS[provider].label;
     try {
-      const response = await this.fetcher(job.endpoint, {
-        method: 'POST',
-        headers: {Authorization: 'Bearer ' + this.keyReader(), 'Content-Type': 'application/json', 'X-Client-Request-Id': job.id},
-        body: JSON.stringify({...job.settings, prompt: job.prompt}),
-        signal: AbortSignal.timeout(600000),
-      });
-      job.requestId = response.headers.get('x-request-id'); job.httpStatus = response.status;
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        const code = String(data.error?.code || data.error?.type || response.status);
-        job.status = response.status >= 500 ? 'unknown' : 'failed';
-        job.errorCode = code;
-        const credit = /insufficient_quota|billing/i.test(code);
-        job.error = credit ? '크레딧이 부족합니다. 결제 페이지에서 잔액을 충전한 뒤 재개하세요.'
-          : ({401: 'API 키 인증에 실패했습니다.', 403: '모델 사용 권한 또는 조직 인증을 확인하세요.', 429: '요청 한도에 걸렸습니다. 잠시 후 재개하세요.'})[response.status]
-          || (data.error?.message ? redact(data.error.message) : 'OpenAI API 요청이 거절되었습니다 (HTTP ' + response.status + ').');
-        this.save(job);
-        if (credit || [401, 403, 429].includes(response.status) || response.status >= 500) this.pause(job.error);
-        return;
+      const result = await ADAPTERS[provider]({job, key: this.requireKey(job.settings.model), fetcher: this.fetcher, falInfo: id => this.falInfo(id)});
+      job.requestId = result.requestId || null; job.httpStatus = 200;
+      let bytes = result.bytes;
+      if (!bytes && result.url) {
+        // fal returns a link: remember it first so a failed download can still be recovered by hand.
+        job.originalUrl = result.url; this.save(job);
+        const download = await this.fetcher(result.url, {signal: AbortSignal.timeout(120000)});
+        if (!download.ok) throw Error('생성된 이미지를 내려받지 못했습니다 (HTTP ' + download.status + ').');
+        bytes = Buffer.from(await download.arrayBuffer());
+        result.mime ||= download.headers.get('content-type');
       }
-      const data = await response.json();
-      const item = data.data?.[0];
-      if (!item?.b64_json) throw Error('이미지 데이터가 없는 응답입니다.');
-      const bytes = Buffer.from(item.b64_json, 'base64');
-      const ext = {jpeg: 'jpg', png: 'png', webp: 'webp'}[job.settings.output_format];
-      const model = job.settings.model.replaceAll('.', '-');
+      const ext = MIME_EXT[String(result.mime || '').split(';')[0]] || {jpeg: 'jpg', png: 'png', webp: 'webp'}[job.settings.output_format] || 'png';
+      const model = modelSlug(job.settings.model);
       const relative = 'images/originals/' + model + '/' + job.id + '.' + ext;
       const original = path.join(this.root, relative);
       fs.mkdirSync(path.dirname(original), {recursive: true});
       fs.writeFileSync(original, bytes, {flag: 'wx'});
       received = true;
-      job.localImagePath = relative; job.localFileRole = 'generation_original'; job.originalUrl = item.url || null;
-      job.usage = data.usage || null; job.costUsd = costOf(data.usage);
-      job.actualSettings = {quality: data.quality ?? null, size: data.size ?? null, background: data.background ?? null, output_format: data.output_format ?? null};
-      job.revisedPrompt = item.revised_prompt || null; job.apiCreated = data.created; job.finishedAt = now();
+      job.localImagePath = relative; job.localFileRole = 'generation_original'; job.originalUrl = result.url || null;
+      job.usage = result.usage || null;
+      job.costUsd = result.openaiUsage ? costOf(result.usage) : result.costUsd ?? null;
+      job.actualSettings = result.actual || null;
+      job.revisedPrompt = result.revisedPrompt || null; job.apiCreated = result.created || null; job.finishedAt = now();
       this.save(job);
       const meta = await sharp(bytes).metadata();
       job.width = meta.width; job.height = meta.height; job.format = meta.format;
+      if (job.costUsd == null && result.costPerMegapixel != null) job.costUsd = Math.round(result.costPerMegapixel * Math.ceil(meta.width * meta.height / 1e6) * 1e6) / 1e6;
       job.localPreviewPath = 'thumbs/' + model + '/' + job.id + '.jpg';
       fs.mkdirSync(path.dirname(path.join(this.root, job.localPreviewPath)), {recursive: true});
       await sharp(bytes).resize({width: 640, height: 960, fit: 'inside', withoutEnlargement: true}).flatten({background: '#111114'}).jpeg({quality: 84}).toFile(path.join(this.root, job.localPreviewPath));
@@ -256,10 +282,26 @@ export class Studio {
         try { await this.merge(job); } catch { job.galleryError = '이미지는 저장했지만 기존 갤러리 병합에 실패했습니다. 보관함에서 다시 병합하세요.'; this.save(job); }
       }
     } catch (error) {
+      if (error instanceof HttpError) {
+        // The provider refused the request, so nothing was generated or charged.
+        job.requestId = error.requestId || null; job.httpStatus = error.status;
+        job.status = error.status >= 500 ? 'unknown' : 'failed';
+        job.errorCode = error.code;
+        const credit = error.status === 402 || /insufficient_quota|billing|balance|credit|payment/i.test(error.code + ' ' + error.message);
+        job.error = credit ? label + ' 크레딧이 부족합니다. 충전한 뒤 재개하세요.'
+          : ({401: label + ' API 키 인증에 실패했습니다.', 403: label + ' 모델 사용 권한 또는 계정 인증을 확인하세요.', 429: label + ' 요청 한도에 걸렸습니다. 잠시 후 재개하세요.'})[error.status]
+          || (error.message ? label + ': ' + error.message : label + ' API 요청이 거절되었습니다 (HTTP ' + error.status + ').');
+        this.save(job);
+        if (credit || [401, 403, 429].includes(error.status) || error.status >= 500) this.pause(job.error);
+        return;
+      }
       job.status = received ? 'saved_unindexed' : 'unknown';
-      job.error = received ? '원본은 저장했습니다. 미리보기 생성 또는 병합을 확인하세요.' : '응답을 확인하지 못했습니다. 중복 과금을 막기 위해 자동으로 다시 요청하지 않습니다.';
+      job.error = received ? '원본은 저장했습니다. 미리보기 생성 또는 병합을 확인하세요.'
+        : job.originalUrl ? '생성은 끝났지만 이미지를 내려받지 못했습니다. 원본 링크로 직접 받으세요.'
+        : '응답을 확인하지 못했습니다. 중복 과금을 막기 위해 자동으로 다시 요청하지 않습니다.';
+      if (!received && error.message) job.detail = redact(error.message);
       this.save(job);
-      if (!received) this.pause('통신이 끊겼습니다. OpenAI 사용량 화면을 확인한 뒤 재개하세요.');
+      if (!received) this.pause('통신이 끊겼습니다. ' + label + ' 사용량 화면을 확인한 뒤 재개하세요.');
     }
   }
 
@@ -283,13 +325,13 @@ export class Studio {
           data.people.push(person);
         }
         job.personNumber = person.number;
-        const modelKey = job.settings.model.replaceAll('.', '-');
-        if (!data.models.some(m => m.key === modelKey)) data.models.push({key: modelKey, label: job.settings.model, displayName: job.settings.model + ' · OpenAI API'});
+        const modelKey = modelSlug(job.settings.model);
+        if (!data.models.some(m => m.key === modelKey)) data.models.push({key: modelKey, label: job.settings.model, displayName: job.settings.model + ' · ' + (job.producer || 'OpenAI API')});
         person.availableModelKeys = [...new Set([...(person.availableModelKeys || []), modelKey])];
         const preview = (await sharp(path.join(this.root, job.localPreviewPath)).resize({width: 384, height: 512, fit: 'inside'}).jpeg({quality: 82}).toBuffer()).toString('base64');
         data.embeddedImages ||= {};
         data.embeddedImages['openai-api-' + job.id] = 'data:image/jpeg;base64,' + preview;
-        data.jobs.push({number: person.number, modelKey, assetKey: 'openai-api-' + job.id, generationId: job.id, producer: 'OpenAI API', generationMode: 'text-to-image', prompt: job.prompt, settings: job.settings, actualSettings: job.actualSettings, status: 'completed', saved: true, localImagePath: job.localImagePath, localPreviewPath: job.localPreviewPath, localFileRole: 'generation_original', originalUrl: job.originalUrl, width: job.width, height: job.height, format: job.format, requestId: job.requestId, usage: job.usage, createdAt: job.createdAt});
+        data.jobs.push({number: person.number, modelKey, assetKey: 'openai-api-' + job.id, generationId: job.id, producer: job.producer || 'OpenAI API', generationMode: 'text-to-image', prompt: job.prompt, settings: job.settings, actualSettings: job.actualSettings, status: 'completed', saved: true, localImagePath: job.localImagePath, localPreviewPath: job.localPreviewPath, localFileRole: 'generation_original', originalUrl: job.originalUrl, width: job.width, height: job.height, format: job.format, requestId: job.requestId, usage: job.usage, createdAt: job.createdAt});
         data.updatedAt = now();
         fs.mkdirSync(path.dirname(this.galleryBackupPath), {recursive: true});
         if (!fs.existsSync(this.galleryBackupPath)) fs.copyFileSync(file, this.galleryBackupPath, fs.constants.COPYFILE_EXCL);
@@ -304,13 +346,16 @@ export class Studio {
   }
 
   // Spending since a moment, from the usage the API itself reported for each image.
-  spending(since) {
+  // With a provider, only that provider's images count (each provider bills from its own balance).
+  spending(since, provider) {
     const from = since ? Date.parse(since) : 0;
     const day = new Date(); day.setHours(0, 0, 0, 0);
     const month = new Date(day.getFullYear(), day.getMonth(), 1);
     let sinceUsd = 0, sinceCount = 0, todayUsd = 0, todayCount = 0, monthUsd = 0, totalUsd = 0, totalCount = 0;
     for (const j of this.cache.values()) {
-      const cost = j.costUsd ?? costOf(j.usage);
+      const jobProvider = j.provider || providerOf(j.settings?.model || '');
+      if (provider && jobProvider !== provider) continue;
+      const cost = j.costUsd ?? (jobProvider === 'openai' ? costOf(j.usage) : null);
       if (cost == null) continue;
       const at = Date.parse(j.finishedAt || j.updatedAt || j.createdAt);
       totalUsd += cost; totalCount++;
@@ -324,7 +369,16 @@ export class Studio {
   // Estimated price of one image with these settings: average of recent real results, else a pixel-scaled guess.
   estimate(input) {
     let settings;
-    try { settings = validate(input, this.models); } catch { return null; }
+    try { settings = this.validate(input); } catch { return null; }
+    const provider = providerOf(settings.model);
+    if (provider !== 'openai') {
+      const past = this.jobs().filter(j => j.status === 'completed' && j.costUsd != null && j.settings?.model === settings.model && j.settings?.size === settings.size && j.settings?.quality === settings.quality).slice(0, 20);
+      if (past.length) return {usd: past.reduce((s, j) => s + j.costUsd, 0) / past.length, basis: 'history', samples: past.length};
+      if (provider === 'google') return {usd: GEMINI_MODELS[settings.model.slice(7)]?.sizes[geminiResolution(settings.model, settings.quality)] ?? null, basis: 'price', samples: 0};
+      const price = this.falInfo(settings.model)?.price;
+      if (!price) return {usd: null, basis: 'unknown', samples: 0};
+      return {usd: /megapixel/i.test(price.unit) ? price.unit_price * 2 : price.unit_price, basis: /megapixel/i.test(price.unit) ? 'price-mp' : 'price', samples: 0};
+    }
     const done = this.jobs().filter(j => j.status === 'completed' && j.usage && j.settings?.model === settings.model && j.settings?.quality === settings.quality);
     const exact = done.filter(j => j.settings.size === settings.size).slice(0, 20);
     if (exact.length) return {usd: exact.reduce((s, j) => s + (j.costUsd ?? costOf(j.usage)), 0) / exact.length, basis: 'history', samples: exact.length};

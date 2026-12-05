@@ -2,8 +2,14 @@ import {app, BrowserWindow, Menu, Notification, clipboard, dialog, ipcMain, nati
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {Studio, SIZES, QUALITIES, COMPLEXITIES, FORMATS, BACKGROUNDS, PRICES, organizationCosts, validate, atomic} from './engine.mjs';
+import {Studio, SIZES, QUALITIES, COMPLEXITIES, FORMATS, BACKGROUNDS, PRICES, organizationCosts, atomic} from './engine.mjs';
 import {importMarkdown, startImport, listImports, cancelImport} from './imports.mjs';
+import {PROVIDERS, FAL_SUGGESTED, falSearch, falModelInfo, falPricing} from './providers.mjs';
+
+const PROVIDER_LINKS = {
+  google: {keys: 'https://aistudio.google.com/apikey', usage: 'https://aistudio.google.com/usage'},
+  fal: {keys: 'https://fal.ai/dashboard/keys', usage: 'https://fal.ai/dashboard/usage-billing/credits'},
+};
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BILLING_URL = 'https://platform.openai.com/settings/organization/billing/overview';
@@ -51,6 +57,20 @@ function keySource() {
   if (settings.keyFile) { try { readKey(); return 'file'; } catch { return 'broken-file'; } }
   return null;
 }
+// Keys for the other providers: environment variable first, then the key sealed in settings.
+const PROVIDER_ENV = {google: 'GEMINI_API_KEY', fal: 'FAL_KEY'};
+function keyFor(provider) {
+  if (provider === 'openai') { try { return readKey(); } catch { return null; } }
+  const env = process.env[PROVIDER_ENV[provider]]?.trim();
+  if (env) return env;
+  try { return unseal(settings.providerKeys?.[provider]) || null; } catch { return null; }
+}
+function providerState() {
+  return Object.fromEntries(['google', 'fal'].map(p => [p, {
+    configured: !!keyFor(p), fromEnv: !!process.env[PROVIDER_ENV[p]]?.trim(),
+    ...(p === 'fal' ? {models: (settings.falModels || []).map(m => ({id: m.id, endpoint: m.endpoint, label: m.label, price: m.price}))} : {}),
+  }]));
+}
 
 // ---------- state broadcast ----------
 let pushTimer;
@@ -69,8 +89,10 @@ function slimJob(j) {
 }
 function balance() {
   const b = settings.balance;
-  const spend = studio.spending(b?.at);
+  const spend = studio.spending(b?.at, 'openai');
+  const others = Object.fromEntries(['google', 'fal'].map(p => { const s = studio.spending(null, p); return [p, {monthUsd: s.monthUsd, totalUsd: s.totalUsd, totalCount: s.totalCount}]; }));
   return {
+    others,
     baseline: b || null,
     remaining: b ? b.amount - spend.sinceUsd : null,
     org: orgCost && b ? {...orgCost, remaining: b.amount - orgCost.usd} : orgCost,
@@ -84,7 +106,7 @@ function snapshot() {
   return {
     configured: !!keySource(), keySource: keySource(), keyFile: settings.keyFile || null,
     storageRoot: studio.root, hasGallery: studio.hasGallery(),
-    models: studio.models, options: {sizes: SIZES, qualities: QUALITIES, complexities: COMPLEXITIES, formats: FORMATS, backgrounds: BACKGROUNDS}, prices: PRICES,
+    models: studio.models, modelInfo: studio.modelCatalog(), providers: providerState(), options: {sizes: SIZES, qualities: QUALITIES, complexities: COMPLEXITIES, formats: FORMATS, backgrounds: BACKGROUNDS}, prices: PRICES,
     queue: {blocked: studio.blocked, reason: studio.blockReason, busy: studio.busy, queued: jobs.filter(j => j.status === 'queued').length, paused: jobs.filter(j => j.status === 'paused').length, running: jobs.filter(j => j.status === 'running').length},
     jobs, imports: listImports(studio), balance: balance(), version: app.getVersion(), promptCount: studio.prompts.length,
   };
@@ -117,7 +139,7 @@ async function refreshOrgCost() {
 // ---------- engine ----------
 function startStudio() {
   fs.mkdirSync(settings.storageRoot, {recursive: true});
-  studio = new Studio({root: settings.storageRoot, appRoot, keyReader: readKey, onChange: push});
+  studio = new Studio({root: settings.storageRoot, appRoot, keyReader: readKey, keyFor, falModels: () => settings.falModels || [], onChange: push});
   if (keySource()) studio.fetchModels().catch(() => {});
 }
 function jobFile(id, which = 'original') {
@@ -143,9 +165,10 @@ const handlers = {
   checkModels: () => studio.fetchModels(),
   importMarkdown: (_e, input) => {
     const {autoGenerate, name, text, ...rest} = input;
-    let result = importMarkdown(studio, {name, text, settings: validate(rest, studio.models)});
+    const batchSettings = studio.validate(rest);
+    let result = importMarkdown(studio, {name, text, settings: batchSettings});
     if (autoGenerate && !result.duplicate) {
-      try { readKey(); result = startImport(studio, result.id); } catch (error) { result.startError = error.message; }
+      try { studio.requireKey(batchSettings.model); result = startImport(studio, result.id); } catch (error) { result.startError = error.message; }
     }
     push();
     return result;
@@ -158,7 +181,11 @@ const handlers = {
       return {name: path.basename(file), text: fs.readFileSync(file, 'utf8')};
     })};
   },
-  startImport: (_e, id) => { readKey(); const r = startImport(studio, id); push(); return r; },
+  startImport: (_e, id) => {
+    const model = listImports(studio).find(b => b.id === id)?.settings?.model;
+    if (model) studio.requireKey(model); else readKey();
+    const r = startImport(studio, id); push(); return r;
+  },
   cancelImport: (_e, id) => { const r = cancelImport(studio, id); push(); return r; },
   syncGallery: (_e, id) => studio.merge(studio.get(id)),
   openOriginal: async (_e, id) => { const error = await shell.openPath(jobFile(id)); if (error) throw Error('파일을 열지 못했습니다.'); return true; },
@@ -201,6 +228,43 @@ const handlers = {
     return result || {saved: true};
   },
   refreshCosts: () => refreshOrgCost(),
+  setProviderKey: async (_e, {provider, key}) => {
+    if (!['google', 'fal'].includes(provider)) throw Error('지원하지 않는 서비스입니다.');
+    const value = String(key || '').trim();
+    if (value.length < 20 || /\s/.test(value)) throw Error(PROVIDERS[provider].label + ' API 키를 그대로 붙여넣으세요.');
+    if (provider === 'google' && !/^AIza[0-9A-Za-z_-]{20,}$/.test(value)) throw Error('Google AI Studio 키는 AIza 로 시작합니다.');
+    if (provider === 'fal') {
+      // The pricing endpoint needs a valid key, so it doubles as the key check.
+      await falPricing({endpoints: [FAL_SUGGESTED[0]], key: value});
+    }
+    settings.providerKeys = {...settings.providerKeys, [provider]: seal(value)}; saveSettings();
+    let added = 0;
+    if (provider === 'fal' && !(settings.falModels || []).length) {
+      const infos = await Promise.allSettled(FAL_SUGGESTED.map(endpoint => falModelInfo({endpoint, key: value})));
+      settings.falModels = infos.filter(r => r.status === 'fulfilled').map(r => r.value); added = settings.falModels.length; saveSettings();
+    }
+    push(); return {saved: true, added};
+  },
+  clearProviderKey: (_e, provider) => { if (settings.providerKeys) delete settings.providerKeys[provider]; saveSettings(); push(); return true; },
+  openProvider: (_e, {provider, page}) => { const url = PROVIDER_LINKS[provider]?.[page]; if (url) shell.openExternal(url); return !!url; },
+  falSearch: (_e, q) => falSearch({q: String(q || '').slice(0, 80), key: keyFor('fal')}),
+  falAdd: async (_e, endpoint) => {
+    const id = String(endpoint || '').trim().replace(/^https?:\/\/(fal\.run|fal\.ai\/models)\//, '').replace(/\/+$/, '');
+    if (!/^[\w.-]+(\/[\w.-]+)+$/.test(id)) throw Error('fal 엔드포인트 ID를 확인하세요 (예: fal-ai/flux/dev).');
+    if ((settings.falModels || []).some(m => m.endpoint === id)) throw Error('이미 추가한 모델입니다.');
+    if ((settings.falModels || []).length >= 24) throw Error('fal 모델은 24개까지 추가할 수 있습니다.');
+    const info = await falModelInfo({endpoint: id, key: keyFor('fal')});
+    settings.falModels = [...(settings.falModels || []), info]; saveSettings(); push();
+    return info;
+  },
+  falRemove: (_e, id) => { settings.falModels = (settings.falModels || []).filter(m => m.id !== id && m.endpoint !== id); saveSettings(); push(); return true; },
+  falRefreshPrices: async () => {
+    const list = settings.falModels || [];
+    if (!list.length) return {updated: 0};
+    const prices = await falPricing({endpoints: list.map(m => m.endpoint), key: keyFor('fal')});
+    for (const m of list) if (prices[m.endpoint]) m.price = prices[m.endpoint];
+    saveSettings(); push(); return {updated: Object.keys(prices).length};
+  },
   chooseStorage: async () => {
     if (studio.busy || studio.jobs().some(j => ['queued', 'running'].includes(j.status))) throw Error('생성이 끝난 뒤 저장 위치를 바꾸세요.');
     const picked = await dialog.showOpenDialog(win, {title: '이미지 저장 위치 선택', properties: ['openDirectory', 'createDirectory']});
@@ -278,7 +342,7 @@ app.whenReady().then(async () => {
     const dir = process.env.STUDIO_SMOKE_DIR;
     if (dir) {
       fs.writeFileSync(path.join(dir, 'smoke.json'), JSON.stringify(report, null, 2));
-      for (const [name, script] of [['create', ''], ['popover', "document.querySelector('#balance-pill').click()"], ['library', "document.querySelector('#balance-pill').click();document.querySelector('[data-view=library]').click()"], ['lightbox', "document.querySelector('.tile')?.click()"], ['batch', "document.querySelector('#lightbox').close();document.querySelector('[data-view=batch]').click()"], ['settings', "document.querySelector('[data-view=settings]').click()"]]) {
+      for (const [name, script] of [['create', ''], ['models', "document.querySelector('#provider-tabs [data-provider=google]')?.click()"], ['popover', "document.querySelector('#balance-pill').click()"], ['library', "document.querySelector('#balance-pill').click();document.querySelector('[data-view=library]').click()"], ['lightbox', "document.querySelector('.tile')?.click()"], ['batch', "document.querySelector('#lightbox').close();document.querySelector('[data-view=batch]').click()"], ['settings', "document.querySelector('[data-view=settings]').click()"]]) {
         if (script) await win.webContents.executeJavaScript(script);
         await new Promise(r => setTimeout(r, 1200));
         fs.writeFileSync(path.join(dir, 'view-' + name + '.png'), (await win.webContents.capturePage()).toPNG());

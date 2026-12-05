@@ -69,16 +69,56 @@ function restoreDraft() {
   $('char-count').textContent = $('prompt').value.length.toLocaleString();
 }
 
+// ---------------- models (several providers) ----------------
+const PROVIDER_LABEL = {openai: 'OpenAI', google: 'Google', fal: 'fal.ai'};
+let activeProvider = null;
+const modelEntry = id => state?.modelInfo?.find(m => m.id === id);
+const providerOf = id => /^google:/.test(id) ? 'google' : /^fal:/.test(id) ? 'fal' : 'openai';
+function modelName(id) {
+  if (!id) return '';
+  const m = modelEntry(id);
+  if (m) return m.provider === 'openai' ? m.label.replace(/^GPT Image /, '') : m.label;
+  return (MODEL_INFO[id]?.[0]) || id.replace(/^(google|fal):/, '').split('/').slice(-2).join('/');
+}
 function renderModels() {
-  if (!changed('models', state.models)) return;
+  if (!changed('models', state.modelInfo)) return;
   const saved = JSON.parse(localStorage.getItem('studio.settings') || '{}').model;
-  const current = form.querySelector('[name=model]:checked')?.value || saved;
-  $('models').replaceChildren(...state.models.map((id, i) => {
-    const [name, desc] = MODEL_INFO[id] || [id.replace('gpt-image-2.6-', ''), id];
-    return h('label', {class: 'model-card'}, h('input', {type: 'radio', name: 'model', value: id, checked: current ? current === id : i === 0}), h('span', {}, h('i'), h('b', {}, name), h('small', {}, desc)));
-  }));
-  if (!form.querySelector('[name=model]:checked')) form.querySelector('[name=model]').checked = true;
-  $('model-list').replaceChildren(...state.models.map(id => h('span', {class: 'model-pill'}, id)));
+  let current = form.querySelector('[name=model]:checked')?.value || saved;
+  if (!state.modelInfo.some(m => m.id === current)) current = state.modelInfo[0]?.id;
+  $('models').replaceChildren(...state.modelInfo.map(m =>
+    h('label', {class: 'model-card', 'data-provider': m.provider}, h('input', {type: 'radio', name: 'model', value: m.id, checked: m.id === current}), h('span', {}, h('i'), h('b', {}, m.label), h('small', {}, m.desc)))));
+  const providers = [...new Set(state.modelInfo.map(m => m.provider))];
+  $('provider-tabs').hidden = providers.length < 2;
+  $('provider-tabs').replaceChildren(...providers.map(p => h('button', {type: 'button', role: 'tab', 'data-provider': p, onclick: () => selectProvider(p, true)}, PROVIDER_LABEL[p], h('em', {class: 'num'}, String(state.modelInfo.filter(m => m.provider === p).length)))));
+  $('more-models').hidden = providers.length > 1;
+  $('model-list').replaceChildren(...state.modelInfo.filter(m => m.provider === 'openai').map(m => h('span', {class: 'model-pill'}, m.id)));
+  selectProvider(providerOf(current || ''), false);
+}
+// Shows one provider's model cards. When the user picks a tab, its first (or last used) model is selected.
+function selectProvider(provider, pick) {
+  activeProvider = provider;
+  for (const b of $('provider-tabs').children) b.setAttribute('aria-selected', String(b.dataset.provider === provider));
+  for (const card of $('models').children) card.hidden = card.dataset.provider !== provider;
+  if (pick && providerOf(form.querySelector('[name=model]:checked')?.value || '') !== provider) {
+    const remembered = localStorage.getItem('studio.model.' + provider);
+    const radio = form.querySelector(`[name=model][value="${CSS.escape(remembered || '')}"]`) || [...form.querySelectorAll('[name=model]')].find(r => providerOf(r.value) === provider);
+    if (radio) { radio.checked = true; form.dispatchEvent(new Event('change')); }
+  }
+  applyCaps();
+}
+// Dims the options the selected model does not take; the engine drops them anyway.
+function applyCaps() {
+  const id = form.querySelector('[name=model]:checked')?.value;
+  const caps = modelEntry(id)?.caps || {quality: 'openai', complexity: true, background: true, formats: ['png', 'webp', 'jpeg']};
+  if (id) localStorage.setItem('studio.model.' + providerOf(id), id);
+  $('f-quality').classList.toggle('na', !caps.quality);
+  $('quality-hint').textContent = caps.quality === 'resolution' ? 'Low·Medium·자동 = 1K, High = 2K' : caps.quality ? '' : '이 모델은 품질 옵션이 없습니다';
+  $('f-complexity').classList.toggle('na', !caps.complexity);
+  $('f-background').classList.toggle('na', !caps.background);
+  $('f-format').classList.toggle('na', !caps.formats.length);
+  for (const o of form.elements.output_format.options) o.disabled = caps.formats.length > 0 && !caps.formats.includes(o.value);
+  const m = modelEntry(id);
+  $('model-hint').textContent = m ? (m.provider === 'openai' ? 'OpenAI 잔액에서 차감' : PROVIDER_LABEL[m.provider] + ' 계정에서 별도 청구') : '';
 }
 
 let estimateTimer, lastEstimate = null;
@@ -88,15 +128,19 @@ function refreshEstimate() {
     if (!state) return;
     let est; try { est = await S.estimate(currentSettings()); } catch {}
     const box = $('estimate'), n = count();
-    if (!est) { box.querySelector('strong').textContent = '—'; box.querySelector('em').textContent = ''; return; }
-    if (lastEstimate !== est.usd) { lastEstimate = est.usd; renderBalance(); }
+    if (!est || est.usd == null) {
+      box.querySelector('strong').textContent = '—'; box.querySelector('em').textContent = est ? '가격 정보 없음' : '';
+      $('batch-each').textContent = '—'; $('drop-settings').textContent = '위 설정으로 생성'; return;
+    }
+    const openai = providerOf(currentSettings().model || '') === 'openai';
+    if (openai && lastEstimate !== est.usd) { lastEstimate = est.usd; renderBalance(); }
     const total = est.usd * n;
     box.querySelector('strong').textContent = '약 ' + usd(total) + (n > 1 ? ` (${n}장)` : '');
-    const basis = est.basis === 'history' ? `최근 ${est.samples}장 평균` : est.basis === 'scaled' ? '크기 환산 추정' : '첫 생성 전 추정';
-    const remaining = displayRemaining();
+    const basis = {history: `최근 ${est.samples}장 평균`, scaled: '크기 환산 추정', price: '공시 가격 기준', 'price-mp': '메가픽셀 단가 추정'}[est.basis] || '첫 생성 전 추정';
+    const remaining = openai ? displayRemaining() : null;
     const short = remaining != null && remaining < total;
     box.classList.toggle('warn', short);
-    box.querySelector('em').textContent = short ? '잔액이 부족할 수 있습니다' : basis;
+    box.querySelector('em').textContent = short ? '잔액이 부족할 수 있습니다' : openai ? basis : basis + ' · 별도 청구';
     $('drop-settings').textContent = `위 설정으로 생성 · 장당 약 ${usd(est.usd)}${remaining != null ? ` · 잔액으로 약 ${imagesLeft(remaining).toLocaleString()}장` : ''}`;
     $('batch-each').textContent = '약 ' + usd(est.usd);
   }, 120);
@@ -105,7 +149,7 @@ function refreshEstimate() {
 // ---------------- batch settings (mirror of the composer controls) ----------------
 const MIRROR_LABELS = {size: {'1024x1536': '세로 2:3', '1024x1024': '정사각 1:1', '1536x1024': '가로 3:2', auto: '자동'}, complexity: {'': '기본'}};
 function composerOptions(name) {
-  if (name === 'model') return (state?.models || []).map(id => [id, (MODEL_INFO[id] || [id])[0]]);
+  if (name === 'model') return (state?.modelInfo || []).map(m => [m.id, PROVIDER_LABEL[m.provider] + ' · ' + modelName(m.id)]);
   const el = form.elements[name];
   if (el instanceof HTMLSelectElement) return [...el.options].map(o => [o.value, o.textContent]);
   return [...form.querySelectorAll(`[name=${name}]`)].map(r => [r.value, MIRROR_LABELS[name]?.[r.value] ?? r.parentElement.textContent.trim()]);
@@ -164,7 +208,7 @@ function renderCanvas() {
     const timer = h('span', {class: 'num'}, '00:00');
     const position = state.jobs.filter(j => j.status === 'queued').reverse().findIndex(j => j.id === job.id) + 1;
     const label = job.status === 'running' ? '이미지를 생성하는 중입니다' : job.status === 'paused' ? '대기열 정지됨' : `대기 중 · ${position}번째`;
-    frame.append(h('div', {class: 'render-label'}, h('strong', {}, label), job.status === 'running' ? timer : null, job.status === 'running' ? h('div', {class: 'render-bar'}) : null, h('small', {}, job.title + ' · ' + (MODEL_INFO[job.settings.model]?.[0] || job.settings.model) + ' · ' + job.settings.quality)));
+    frame.append(h('div', {class: 'render-label'}, h('strong', {}, label), job.status === 'running' ? timer : null, job.status === 'running' ? h('div', {class: 'render-bar'}) : null, h('small', {}, [job.title, modelName(job.settings.model), job.settings.quality].filter(Boolean).join(' · '))));
     canvas.replaceChildren(frame);
     if (job.status === 'running') {
       const start = Date.parse(job.startedAt || job.createdAt);
@@ -179,7 +223,7 @@ function buildEmpty() {
   return h('div', {class: 'canvas-empty', id: 'canvas-empty'}, h('div', {class: 'halo'}), h('h2', {}, '새 장면을 시작합니다'), h('p', {}, '왼쪽에 프롬프트를 쓰고 ', h('b', {}, '이미지 생성'), '을 누르세요.', h('br'), '완성된 이미지는 끌어서 다른 앱으로 바로 옮길 수 있습니다.'));
 }
 const btnIcon = (name, label, onclick) => h('button', {type: 'button', title: label, 'aria-label': label, onclick}, icon(name));
-const metaLine = j => [MODEL_INFO[j.settings.model]?.[0] || j.settings.model, j.settings.quality, j.width ? j.width + '×' + j.height : j.settings.size, j.costUsd != null ? usd(j.costUsd) : null].filter(Boolean).join(' · ');
+const metaLine = j => [modelName(j.settings.model), j.settings.quality, j.width ? j.width + '×' + j.height : j.settings.size, j.costUsd != null ? usd(j.costUsd) : null].filter(Boolean).join(' · ');
 
 function renderFilmstrip() {
   const list = sessionJobs().slice(0, 16);
@@ -245,7 +289,7 @@ function renderBatches() {
       h('div', {class: 'batch-stats'}, ...[['인식', c.total], ['완료', c.completed], ['생성 중', c.running], ['대기', c.queued + c.pending + c.paused], ['기존', c.skipped], ['실패', c.failed + c.unknown]].map(([l, v]) => h('span', {}, h('b', {}, v), l))),
       bar,
       thumbs.length ? h('div', {class: 'mini-thumbs'}, ...thumbs.map(i => h('img', {src: media(i.preview), alt: i.title, loading: 'lazy'}))) : null,
-      h('div', {class: 'batch-foot'}, h('p', {class: 'batch-note'}, note, ' ', h('span', {class: 'dim'}, `· ${(MODEL_INFO[b.settings.model] || [b.settings.model])[0]} ${b.settings.quality} ${b.settings.size}`)), ...actions),
+      h('div', {class: 'batch-foot'}, h('p', {class: 'batch-note'}, note, ' ', h('span', {class: 'dim'}, '· ' + [modelName(b.settings.model), b.settings.quality, b.settings.size].filter(Boolean).join(' '))), ...actions),
       details);
   }));
 }
@@ -286,7 +330,7 @@ function renderLibrary() {
   if (view !== 'library') return;
   const list = libraryList();
   const done = state.jobs.filter(j => j.status === 'completed');
-  $('library-sub').textContent = (libFilterName ? `‘${libFilterName}’ 결과 · ` : '') + `완료 ${done.length.toLocaleString()}장 · 누적 사용 ${usd(state.balance.totalUsd, 2)}`;
+  $('library-sub').textContent = (libFilterName ? `‘${libFilterName}’ 결과 · ` : '') + `완료 ${done.length.toLocaleString()}장 · 누적 사용 ${usd(state.balance.totalUsd + Object.values(state.balance.others || {}).reduce((s, o) => s + o.totalUsd, 0), 2)}`;
   if (!changed('library', [list.slice(0, libLimit).map(j => [j.id, j.status, j.localPreviewPath]), libFilterName])) return;
   lbList = list.map(j => j.id);
   $('masonry').replaceChildren(...list.slice(0, libLimit).map(j => {
@@ -313,7 +357,7 @@ function renderLightbox() {
   if (!job) return $('lightbox').close();
   const u = job.usage || {};
   const facts = [
-    ['상태', STATUS[job.status] || job.status], ['모델', job.settings.model], ['품질', job.settings.quality + (job.settings.complexity ? ' · 기획 ' + job.settings.complexity : '')],
+    ['상태', STATUS[job.status] || job.status], ['모델', (PROVIDER_LABEL[providerOf(job.settings.model)] || '') + ' · ' + job.settings.model.replace(/^(google|fal):/, '')], ['품질', [job.settings.quality || '—', job.settings.complexity ? '기획 ' + job.settings.complexity : ''].filter(Boolean).join(' · ')],
     ['크기', job.width ? job.width + ' × ' + job.height : job.settings.size], ['형식', (job.settings.output_format || '').toUpperCase() + ' · ' + job.settings.background],
     ['비용', job.costUsd != null ? usd(job.costUsd, 4) : '—'], ['토큰', u.total_tokens ? `입력 ${u.input_tokens} · 출력 ${u.output_tokens}` : '—'],
     ['만든 시각', when(job.finishedAt || job.createdAt)], ['프롬프트 번호', job.sourceNumber || job.promptId || '—'], ['요청 ID', job.requestId || '—'],
@@ -376,7 +420,8 @@ function renderPopover() {
   if (b.baseline) rows.push(['기준 이후 사용 (이 앱)', usd(b.sinceUsd) + ` · ${b.sinceCount}장`]);
   if (b.org && !b.org.error) rows.push(['조직 전체 사용 (Costs API)', usd(b.org.usd)]);
   else if (b.org?.error) rows.push(['조직 사용액', '조회 실패']);
-  rows.push(['오늘', usd(b.todayUsd) + ` · ${b.todayCount}장`], ['이번 달', usd(b.monthUsd)], ['장당 평균', b.totalCount ? usd(b.totalUsd / b.totalCount, 3) : '—']);
+  rows.push(['오늘 (OpenAI)', usd(b.todayUsd) + ` · ${b.todayCount}장`], ['이번 달 (OpenAI)', usd(b.monthUsd)], ['장당 평균', b.totalCount ? usd(b.totalUsd / b.totalCount, 3) : '—']);
+  for (const [p, o] of Object.entries(b.others || {})) if (o.totalCount) rows.push([`이번 달 (${PROVIDER_LABEL[p]}, 별도 청구)`, usd(o.monthUsd)]);
   const input = h('input', {inputmode: 'decimal', placeholder: b.baseline ? '새 기준 잔액 ($)' : '결제 페이지 잔액 ($)', 'aria-label': '기준 잔액'});
   $('balance-pop').replaceChildren(
     remaining != null
@@ -407,7 +452,24 @@ function renderQueue() {
 }
 
 // ---------------- settings ----------------
+function renderProviders() {
+  const p = state.providers || {};
+  const line = (id, info, ok) => { $(id).textContent = info; $(id).className = 'status-line ' + (ok ? 'ok' : ''); };
+  line('google-status', p.google?.configured ? (p.google.fromEnv ? '환경 변수 GEMINI_API_KEY 사용 중' : '연결됨 · Nano Banana 4개 모델 사용 가능') : '연결된 키가 없습니다.', p.google?.configured);
+  const falModels = p.fal?.models || [];
+  line('fal-status', p.fal?.configured ? (p.fal.fromEnv ? '환경 변수 FAL_KEY 사용 중' : '연결됨') + ` · 모델 ${falModels.length}개` : '연결된 키가 없습니다.', p.fal?.configured);
+  $('fal-card').hidden = !p.fal?.configured;
+  $('fal-count').textContent = falModels.length + '개';
+  if (changed('fal-models', falModels)) {
+    $('fal-models').replaceChildren(...falModels.map(m => h('div', {class: 'fal-row'},
+      h('div', {}, h('b', {}, m.label), h('small', {class: 'num'}, m.endpoint)),
+      h('span', {class: 'num dim'}, m.price ? `$${m.price.unit_price} / ${m.price.unit}` : '가격 미확인'),
+      h('button', {class: 'ghost sm danger-text', type: 'button', onclick: () => act(() => S.falRemove(m.id), '모델을 뺐습니다.')}, '빼기'))));
+    if (!falModels.length) $('fal-models').replaceChildren(h('p', {class: 'muted small'}, '추가한 모델이 없습니다. 아래에서 검색해 추가하세요.'));
+  }
+}
 function renderSettings() {
+  renderProviders();
   const src = {env: '환경 변수 OPENAI_API_KEY 사용 중', stored: '앱에 암호화해 저장한 키 사용 중', file: '키 파일 연결됨 · ' + (state.keyFile || ''), 'broken-file': '키 파일을 읽지 못했습니다 · ' + (state.keyFile || '')}[state.keySource] || '연결된 키가 없습니다.';
   $('key-status').textContent = src;
   $('key-status').className = 'status-line ' + (state.configured ? 'ok' : 'bad');
@@ -446,7 +508,40 @@ function render(next) {
 for (const b of document.querySelectorAll('[data-view]')) b.addEventListener('click', () => switchView(b.dataset.view));
 document.querySelector('[data-goto=library]').addEventListener('click', () => { clearLibFilter(); switchView('library'); });
 form.addEventListener('submit', e => { e.preventDefault(); submit(); });
-form.addEventListener('change', () => { saveDraft(); refreshEstimate(); syncBatchSettings(); });
+form.addEventListener('change', () => {
+  const p = providerOf(form.querySelector('[name=model]:checked')?.value || '');
+  if (p !== activeProvider) selectProvider(p, false); else applyCaps();
+  saveDraft(); refreshEstimate(); syncBatchSettings();
+});
+for (const [provider, input] of [['google', 'google-input'], ['fal', 'fal-input']]) {
+  $(provider + '-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const r = await act(() => S.setProviderKey({provider, key: $(input).value}), r => provider === 'fal' && r?.added ? `fal 키를 저장하고 추천 모델 ${r.added}개를 추가했습니다.` : '키를 저장했습니다. 직접 입력 화면에서 모델을 고를 수 있습니다.');
+    if (r) $(input).value = '';
+  });
+}
+for (const b of document.querySelectorAll('[data-provider-link]')) b.addEventListener('click', () => { const [provider, page] = b.dataset.providerLink.split(':'); S.openProvider({provider, page}); });
+for (const b of document.querySelectorAll('[data-provider-clear]')) b.addEventListener('click', () => confirm('이 서비스의 키 연결을 해제할까요?') && act(() => S.clearProviderKey(b.dataset.providerClear), '연결을 해제했습니다.'));
+$('fal-prices').addEventListener('click', () => act(() => S.falRefreshPrices(), r => `가격 ${r.updated}개를 새로 받았습니다.`));
+async function addFal(endpoint, button) {
+  if (button) button.disabled = true;
+  const m = await act(() => S.falAdd(endpoint), x => x.label + ' 모델을 추가했습니다.');
+  if (button) { if (m) button.replaceWith(h('span', {class: 'dim small'}, '추가됨')); else button.disabled = false; }
+  return m;
+}
+$('fal-search-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = $('fal-search').value.trim();
+  if (/^[\w.-]+(\/[\w.-]+)+$/.test(q)) { if (await addFal(q)) $('fal-search').value = ''; return; }
+  $('fal-results').replaceChildren(h('p', {class: 'muted small'}, '검색 중입니다…'));
+  const list = await act(() => S.falSearch(q)) || [];
+  const have = new Set((state.providers?.fal?.models || []).map(m => m.endpoint));
+  $('fal-results').replaceChildren(...list.map(m => h('div', {class: 'fal-row'},
+    h('div', {}, h('b', {}, m.label), h('small', {class: 'num'}, m.endpoint), m.desc ? h('small', {}, m.desc) : null),
+    h('span'),
+    have.has(m.endpoint) ? h('span', {class: 'dim small'}, '추가됨') : h('button', {class: 'ghost sm', type: 'button', onclick: ev => addFal(m.endpoint, ev.currentTarget)}, '추가'))));
+  if (!list.length) $('fal-results').replaceChildren(h('p', {class: 'muted small'}, '검색 결과가 없습니다.'));
+});
 $('prompt').addEventListener('input', () => { $('char-count').textContent = $('prompt').value.length.toLocaleString(); saveDraft(); });
 $('title').addEventListener('input', saveDraft);
 for (const b of document.querySelectorAll('[data-step]')) b.addEventListener('click', () => {
