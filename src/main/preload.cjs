@@ -7,7 +7,7 @@ const call = name => async (...args) => {
 };
 const names = ['state', 'prompts', 'estimate', 'generate', 'regenerate', 'cancel', 'hide', 'pause', 'resume', 'cancelWaiting', 'checkModels',
   'importMarkdown', 'chooseMarkdown', 'startImport', 'continueImport', 'cancelImport', 'syncGallery', 'openOriginal', 'showInFolder', 'copyImage', 'copyText',
-  'openStorage', 'openBilling', 'openUsage', 'setBalance', 'clearBalance', 'setApiKey', 'chooseKeyFile', 'clearApiKey', 'setAdminKey', 'refreshCosts', 'chooseStorage',
+  'openStorage', 'openKeys', 'openBilling', 'openUsage', 'setBalance', 'clearBalance', 'setApiKey', 'chooseKeyFile', 'clearApiKey', 'setAdminKey', 'refreshCosts', 'chooseStorage',
   'setProviderKey', 'clearProviderKey', 'openProvider', 'falSearch', 'falAdd', 'falRemove', 'falRefreshPrices'];
 
 const api = Object.fromEntries(names.map(n => [n, call(n)]));

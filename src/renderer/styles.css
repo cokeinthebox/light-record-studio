@@ -397,3 +397,10 @@ body{word-break:keep-all;overflow-wrap:anywhere}
 .composer-scroll>*{min-width:0}
 .model-card small{white-space:normal;overflow:visible;line-height:17px}
 .model-card b{padding-right:24px;overflow-wrap:anywhere}
+
+/* why the queue stopped, on every view */
+main{display:flex;flex-direction:column}
+.view{flex:1 1 0;min-height:0;height:auto}
+.stop-banner{flex:none;display:flex;align-items:center;gap:var(--s12);margin:var(--s16) var(--s40) 0;padding:var(--s12) var(--s16);border-radius:var(--radius-3);background:rgba(249,105,96,.12);color:#FFB0AA;font-size:14px}
+.stop-banner p{flex:1;min-width:0;margin:0;line-height:1.5}
+.stop-banner b{display:block;color:var(--semantic-error)}

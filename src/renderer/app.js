@@ -279,7 +279,7 @@ function renderBatches() {
   const imports = state.imports || [];
   const active = imports.filter(b => ['running', 'queued', 'waiting'].includes(b.phase)).length;
   $('batch-badge').hidden = !active; $('batch-badge').textContent = active;
-  if (!changed('batches', [imports.map(b => [b.id, b.phase, b.counts, b.startRequested]), state.configured, view === 'batch'])) return;
+  if (!changed('batches', [imports.map(b => [b.id, b.phase, b.counts, b.startRequested]), state.configured, view === 'batch', state.queue.reason])) return;
   const open = new Set([...$('batches').querySelectorAll('details[open]')].map(d => d.dataset.id));
   if (!imports.length) { $('batches').replaceChildren(h('div', {class: 'empty'}, h('strong', {}, '아직 가져온 파일이 없습니다'), 'MD 파일을 넣으면 인식한 프롬프트 수와 진행 상황이 여기에 표시됩니다.')); return; }
   $('batches').replaceChildren(...imports.map(b => {
@@ -287,7 +287,7 @@ function renderBatches() {
     const redo = b.items.filter(i => i.disposition === 'new' && ['failed', 'unknown'].includes(i.status));
     const bar = h('div', {class: 'bar'}, h('i')); bar.firstChild.style.width = (100 * done / Math.max(1, c.total)) + '%';
     const running = b.items.find(i => i.status === 'running');
-    const note = running ? `지금 ${running.sourceNumber}번 · ${running.title}` : c.skipped === c.total ? '같은 설정의 기존 결과가 있어 새로 만들지 않았습니다.' : c.pending && !b.startRequested ? '인식 완료. 생성 시작을 누르면 이 파일에 저장된 설정으로 진행합니다.' : b.phase === 'completed' ? '모든 항목을 처리했습니다.' : b.phase === 'paused' ? '대기열을 재개하면 이어서 만듭니다.' : c.cancelled ? `취소된 ${c.cancelled}개가 남아 있습니다.` : '';
+    const note = running ? `지금 ${running.sourceNumber}번 · ${running.title}` : c.skipped === c.total ? '같은 설정의 기존 결과가 있어 새로 만들지 않았습니다.' : c.pending && !b.startRequested ? '인식 완료. 생성 시작을 누르면 이 파일에 저장된 설정으로 진행합니다.' : b.phase === 'completed' ? '모든 항목을 처리했습니다.' : b.phase === 'paused' ? (state.queue.blocked && state.queue.reason) || '대기열을 재개하면 이어서 만듭니다.' : c.cancelled ? `취소된 ${c.cancelled}개가 남아 있습니다.` : '';
     const actions = [];
     if (c.pending && !b.startRequested && !b.cancelled) actions.push(h('button', {class: 'primary sm', disabled: !state.configured, onclick: async () => { if (await ensureRunning()) act(() => S.startImport(b.id), '생성을 시작했습니다.'); }}, '생성 시작 · 약 ' + usd(estimateFor(b.settings) * c.pending)));
     if (c.cancelled) actions.push(h('button', {class: 'primary sm', disabled: !state.configured, onclick: async () => { if (await ensureRunning()) act(() => S.continueImport(b.id), `남은 ${c.cancelled}개를 이어서 만듭니다.`); }}, `남은 ${c.cancelled}개 이어서 만들기 · 약 ` + usd(estimateFor(b.settings) * c.cancelled)));
@@ -456,6 +456,24 @@ function togglePopover(force) {
   if (open) { renderPopover(); if (!state.balance.baseline) pop.querySelector('input')?.focus(); }
 }
 
+// ---------------- why the queue stopped ----------------
+function openKeySettings() { switchView('settings'); $('key-input').scrollIntoView({block: 'center'}); $('key-input').focus(); }
+const resumeQueue = () => act(() => S.resume(), '대기열을 재개했습니다.');
+function renderStop() {
+  const q = state.queue, el = $('stop-banner');
+  el.hidden = !(q.blocked && (q.waiting || q.kind));
+  if (!changed('stop', [el.hidden, q.reason, q.kind, q.provider, q.waiting]) || el.hidden) return;
+  const openai = q.provider === 'openai', actions = [];
+  if (q.kind === 'auth') {
+    if (openai) actions.push(h('button', {class: 'ghost sm', onclick: () => S.openKeys()}, icon('open'), '새 키 발급'));
+    actions.push(h('button', {class: 'primary sm', onclick: openai ? openKeySettings : () => switchView('settings')}, '키 바꾸기'));
+  } else {
+    if (q.kind === 'credit' && openai) actions.push(h('button', {class: 'ghost sm', onclick: () => S.openBilling()}, icon('open'), '결제 페이지'));
+    if (q.waiting) actions.push(h('button', {class: 'primary sm', onclick: resumeQueue}, `재개 · ${q.waiting}개`));
+  }
+  el.replaceChildren(h('p', {}, h('b', {}, '생성이 멈췄습니다' + (q.waiting ? ` · 대기 ${q.waiting}개` : '')), q.reason || ''), ...actions);
+}
+
 // ---------------- queue chip ----------------
 function renderQueue() {
   const q = state.queue, chip = $('queue-chip');
@@ -516,7 +534,7 @@ function switchView(name) {
 function render(next) {
   state = next;
   $('prompt-count').textContent = next.promptCount ?? '';
-  renderModels(); syncBatchSettings(); renderBalance(); renderQueue(); renderCanvas(); renderFilmstrip(); renderBatches(); renderLibrary(); renderSettings();
+  renderModels(); syncBatchSettings(); renderBalance(); renderQueue(); renderStop(); renderCanvas(); renderFilmstrip(); renderBatches(); renderLibrary(); renderSettings();
   if ($('lightbox').open && !$('lightbox').contains(document.activeElement)) { /* keep focus stable */ }
   $('generate').disabled = false;
   $('generate-label').textContent = count() > 1 ? `이미지 ${count()}장 생성` : '이미지 생성';
@@ -584,10 +602,10 @@ $('more').addEventListener('click', () => { libLimit += 80; renderLibrary(); });
 $('lightbox').addEventListener('click', e => { if (e.target === $('lightbox')) $('lightbox').close(); });
 $('balance-pill').addEventListener('click', e => { e.stopPropagation(); togglePopover(); });
 document.addEventListener('click', e => { if (!$('balance-pop').hidden && !$('balance-pop').contains(e.target)) togglePopover(false); });
-$('queue-toggle').addEventListener('click', () => state.queue.blocked ? act(() => S.resume(), '대기열을 재개했습니다.') : act(() => S.pause(), '대기열을 정지했습니다. 진행 중인 한 장은 완료됩니다.'));
+$('queue-toggle').addEventListener('click', () => state.queue.blocked ? resumeQueue() : act(() => S.pause(), '대기열을 정지했습니다. 진행 중인 한 장은 완료됩니다.'));
 $('queue-text').addEventListener('click', () => toast(state.queue.reason || '대기열이 동작 중입니다.', {action: state.queue.waiting ? {label: '대기 모두 취소', run: () => confirm(`대기 중인 ${state.queue.waiting}개 작업을 취소할까요? 진행 중인 한 장은 끝까지 만듭니다.`) && act(() => S.cancelWaiting(), n => n + '개 대기 작업을 취소했습니다.')} : null}));
 
-$('key-form').addEventListener('submit', async e => { e.preventDefault(); if (await act(() => S.setApiKey($('key-input').value), 'API 키를 확인하고 저장했습니다.')) $('key-input').value = ''; });
+$('key-form').addEventListener('submit', async e => { e.preventDefault(); if (!await act(() => S.setApiKey($('key-input').value), 'API 키를 확인하고 저장했습니다.')) return; $('key-input').value = ''; if (state.queue.blocked && state.queue.waiting) toast('API 키를 확인하고 저장했습니다.', {action: {label: `멈춘 ${state.queue.waiting}개 이어서 만들기`, run: resumeQueue}}); });
 $('key-file').addEventListener('click', () => act(() => S.chooseKeyFile(), r => r?.cancelled ? '' : '키 파일을 연결했습니다.'));
 $('key-clear').addEventListener('click', () => confirm('저장한 API 키 연결을 해제할까요?') && act(() => S.clearApiKey(), '연결을 해제했습니다.'));
 $('check-models').addEventListener('click', () => act(() => S.checkModels(), r => '사용 가능한 2.6 모델: ' + r.models.join(', ')));

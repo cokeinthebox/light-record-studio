@@ -78,16 +78,16 @@ test('Google·fal 모델도 같은 대기열로 생성하고 비용은 따로 �
   assert.equal(studio.estimate({model: 'google:gemini-nano-banana-2.1', quality: 'medium'}).usd, 0.0336);
 });
 
-test('서비스가 요청을 거절하면 실패로 남기고 키 문제면 대기열을 멈춘다', async () => {
+test('키가 거절되면 프롬프트를 실패로 넘기지 않고 대기열을 멈춘다', async () => {
   const fetcher = async () => new Response(JSON.stringify({detail: 'Invalid key'}), {status: 401});
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-studio-'));
   const falInfo = {id: 'fal:fal-ai/x', endpoint: 'fal-ai/x', label: 'X', imageSizes: [], aspectRatios: ['1:1'], formats: [], fields: {}};
   const studio = new Studio({root, appRoot, fetcher, keyReader: () => 'sk-test', keyFor: p => p === 'fal' ? 'bad' : 'sk-test', falModels: () => [falInfo], organize: false});
   const [job] = studio.enqueueMany({prompt: 'x', model: 'fal:fal-ai/x'});
   await idle(studio);
-  assert.equal(studio.get(job.id).status, 'failed');
+  assert.equal(studio.get(job.id).status, 'paused');
   assert.match(studio.get(job.id).error, /fal\.ai API 키/);
-  assert.equal(studio.blocked, true);
+  assert.equal(studio.blocked, true); assert.equal(studio.blockKind, 'auth'); assert.equal(studio.blockProvider, 'fal');
 });
 
 test('생성·저장·비용 기록·잔액 집계·예상 비용', async () => {
@@ -127,7 +127,8 @@ test('크레딧 부족이면 대기열을 멈추고 재요청하지 않는다', 
     assert.equal(calls, 1);
     assert.equal(studio.blocked, true);
     assert.match(studio.blockReason, /크레딧/);
-    assert.equal(studio.jobs().filter(j => j.status === 'paused').length, 1);
+    assert.equal(studio.blockKind, 'credit');
+    assert.equal(studio.jobs().filter(j => j.status === 'paused').length, 2);
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });
 
@@ -238,6 +239,31 @@ test('갤러리는 배치가 끝난 뒤 한 번만 저장하고, 끊긴 실행�
   assert.deepEqual(galleryData(root).jobs.map(j => j.prompt), ['one', 'three']);
   assert.match(next.jobs().find(j => j.prompt === 'two').galleryError, /미리보기/);
   assert.equal(next.galleryPending().length, 0);
+});
+
+test('무효가 된 키로는 재개되지 않고, 새 키면 멈춘 프롬프트부터 순서대로 이어진다', async () => {
+  let valid = true, generated = 0; const sent = [];
+  const refuse = () => new Response(JSON.stringify({error: {code: 'invalid_api_key', message: 'Incorrect API key provided'}}), {status: 401});
+  const {root, studio} = setup(async (url, req) => {
+    if (String(url).endsWith('/models')) return valid ? new Response(JSON.stringify({data: [{id: 'gpt-image-2.6-sunburst'}, {id: 'gpt-image-2.6-flare'}]})) : refuse();
+    if (!valid) return refuse();
+    sent.push(JSON.parse(req.body).prompt); if (++generated === 1) valid = false; // revoked after the first image
+    return ok();
+  });
+  try {
+    const md = ['one', 'two', 'three'].map((p, i) => `### ${i + 1}. t\n${p}\n`).join('\n');
+    const batch = importMarkdown(studio, {name: 'k.md', text: md, settings: validate({})});
+    startImport(studio, batch.id);
+    await idle(studio);
+    const counts = () => listImports(studio)[0].counts;
+    assert.equal(counts().completed, 1); assert.equal(counts().failed, 0); assert.equal(counts().paused, 2);
+    for (let i = 0; i < 3; i++) await assert.rejects(studio.checkKey(), /거절/);
+    assert.equal(counts().failed, 0); assert.equal(studio.blocked, true);
+    valid = true;
+    await studio.checkKey(); studio.resume();
+    await idle(studio);
+    assert.deepEqual(sent, ['one', 'two', 'three']); assert.equal(counts().completed, 3);
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });
 
 test('Costs API 합계와 페이지 이어받기', async () => {

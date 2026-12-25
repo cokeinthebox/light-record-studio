@@ -107,7 +107,7 @@ function snapshot() {
     configured: !!keySource(), keySource: keySource(), keyFile: settings.keyFile || null,
     storageRoot: studio.root, hasGallery: studio.hasGallery(),
     models: studio.models, modelInfo: studio.modelCatalog(), providers: providerState(), options: {sizes: SIZES, qualities: QUALITIES, complexities: COMPLEXITIES, formats: FORMATS, backgrounds: BACKGROUNDS}, prices: PRICES,
-    queue: {blocked: studio.blocked, reason: studio.blockReason, busy: studio.busy, queued: jobs.filter(j => j.status === 'queued').length, paused: jobs.filter(j => j.status === 'paused').length, running: jobs.filter(j => j.status === 'running').length, waiting: studio.waiting(), syncing: studio.syncing},
+    queue: {blocked: studio.blocked, reason: studio.blockReason, kind: studio.blockKind, provider: studio.blockProvider, busy: studio.busy, queued: jobs.filter(j => j.status === 'queued').length, paused: jobs.filter(j => j.status === 'paused').length, running: jobs.filter(j => j.status === 'running').length, waiting: studio.waiting(), syncing: studio.syncing},
     jobs, imports: listImports(studio), balance: balance(), version: app.getVersion(), promptCount: studio.prompts.length,
   };
 }
@@ -164,7 +164,7 @@ const handlers = {
   hide: (_e, id) => studio.remove(id),
   pause: () => studio.pause(),
   cancelWaiting: () => studio.cancelWaiting(),
-  resume: () => studio.resume(),
+  resume: async () => { await studio.checkKey(); return studio.resume(); },
   checkModels: () => studio.fetchModels(),
   importMarkdown: (_e, input) => {
     const {autoGenerate, name, text, ...rest} = input;
@@ -201,6 +201,7 @@ const handlers = {
   copyImage: (_e, id) => { clipboard.writeImage(nativeImage.createFromPath(jobFile(id))); return true; },
   copyText: (_e, text) => { clipboard.writeText(String(text).slice(0, 40000)); return true; },
   openStorage: async () => { await shell.openPath(studio.root); return true; },
+  openKeys: () => shell.openExternal('https://platform.openai.com/api-keys'),
   openBilling: () => shell.openExternal(BILLING_URL),
   openUsage: () => shell.openExternal(USAGE_URL),
   setBalance: async (_e, {amount, lowBalance}) => {
@@ -216,7 +217,8 @@ const handlers = {
     if (!/^sk-[A-Za-z0-9_-]{20,}$/.test(value)) throw Error('sk- 로 시작하는 OpenAI API 키를 붙여넣으세요.');
     const previous = settings.apiKey;
     settings.apiKey = seal(value); saveSettings();
-    try { await studio.fetchModels(); } catch (error) { settings.apiKey = previous; saveSettings(); throw error; }
+    try { await studio.fetchModels(); } catch (error) { settings.apiKey = previous; saveSettings(); throw error.status === 401 ? Error('OpenAI가 이 키를 거절했습니다. 새로 발급한 키를 전체 복사해 붙여넣으세요.') : error; }
+    if (studio.blockKind === 'auth' && studio.blockProvider === 'openai') { studio.blockKind = studio.blockProvider = null; studio.blockReason = '새 API 키를 확인했습니다. 재개하면 이어서 생성합니다.'; }
     push(); return {saved: true};
   },
   chooseKeyFile: async () => {
@@ -307,6 +309,7 @@ function setupProtocol() {
   });
 }
 
+function reveal() { if (win && !win.isDestroyed() && !win.isVisible() && !process.argv.includes('--smoke')) win.show(); }
 function createWindow() {
   win = new BrowserWindow({
     width: 1480, height: 960, minWidth: 1080, minHeight: 700, show: false,
@@ -319,7 +322,9 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(({url}) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return {action: 'deny'}; });
   win.webContents.on('will-navigate', event => event.preventDefault());
   win.webContents.session.setPermissionRequestHandler((_c, permission, callback) => callback(permission === 'clipboard-sanitized-write'));
-  win.once('ready-to-show', () => { if (!process.argv.includes('--smoke')) win.show(); });
+  // The first-paint signal can come very late or not at all while the PC is busy, so the window never waits long for it.
+  win.once('ready-to-show', reveal);
+  setTimeout(reveal, 2500);
   win.on('close', async event => {
     if (quitting) return;
     const active = studio.jobs().some(j => ['running', 'queued'].includes(j.status));
@@ -344,7 +349,7 @@ function createWindow() {
   ]));
 }
 
-app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); reveal(); win.focus(); } });
 app.whenReady().then(async () => {
   settings = loadSettings(); saveSettings();
   startStudio(); setupProtocol(); setupIpc(); createWindow();

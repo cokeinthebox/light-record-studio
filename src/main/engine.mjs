@@ -107,6 +107,8 @@ export class Studio {
     this.busy = false;
     this.blocked = false;
     this.blockReason = null;
+    this.blockKind = null; // 'auth' | 'credit' | 'permission' | 'limit' | 'server' | 'network', with the provider that caused it
+    this.blockProvider = null;
     this.syncing = 0;
     this.cache = new Map();
     for (const file of fs.readdirSync(this.dir)) {
@@ -152,7 +154,7 @@ export class Studio {
 
   async fetchModels() {
     const response = await this.fetcher(API + '/models', {headers: {Authorization: 'Bearer ' + this.keyReader()}, signal: AbortSignal.timeout(30000)});
-    if (!response.ok) throw Error(response.status === 401 ? 'API 키 인증에 실패했습니다.' : 'API 연결 확인 실패 (HTTP ' + response.status + ').');
+    if (!response.ok) throw Object.assign(Error(response.status === 401 ? 'OpenAI가 이 API 키를 거절했습니다. 설정에서 새 키로 바꾼 뒤 재개하세요.' : 'API 연결 확인 실패 (HTTP ' + response.status + ').'), {status: response.status});
     const data = await response.json();
     const found = (data.data || []).map(m => m.id).filter(id => OPENAI_PATTERN.test(id));
     if (found.length) this.openaiModels = FALLBACK_MODELS.filter(id => found.includes(id)).concat(found.filter(id => !FALLBACK_MODELS.includes(id)).sort().reverse());
@@ -184,7 +186,7 @@ export class Studio {
   // A stop only protects waiting work. With nothing left waiting, a new request may start on its own.
   releaseIdleBlock() {
     if (!this.blocked || this.waiting()) return;
-    this.blocked = false; this.blockReason = null; this.changed();
+    this.unblock(); this.changed();
   }
 
   enqueue(input) {
@@ -232,14 +234,24 @@ export class Studio {
     this.releaseIdleBlock();
     return total;
   }
-  pause(reason) {
+  unblock() { this.blocked = false; this.blockReason = this.blockKind = this.blockProvider = null; }
+  pause(reason, kind = null, provider = null) {
     this.blocked = true; this.blockReason = reason || '사용자가 대기열을 정지했습니다.';
+    this.blockKind = kind; this.blockProvider = provider;
     for (const j of this.jobs().filter(j => j.status === 'queued')) { j.status = 'paused'; this.save(j); }
     this.changed();
     return {paused: true};
   }
+  // Asks OpenAI whether it still takes the key before waiting OpenAI work is released. Only a clear refusal stops the resume.
+  async checkKey() {
+    if (!this.jobs().some(j => ['queued', 'paused'].includes(j.status) && (j.provider || providerOf(j.settings.model)) === 'openai')) return;
+    try { await this.fetchModels(); } catch (error) {
+      if (error.status !== 401) return;
+      this.pause(error.message, 'auth', 'openai'); throw error;
+    }
+  }
   resume() {
-    this.blocked = false; this.blockReason = null;
+    this.unblock();
     for (const j of this.jobs().filter(j => j.status === 'paused')) { j.status = 'queued'; delete j.error; this.save(j); }
     resumeImports(this); feedImports(this); setImmediate(() => this.pump());
     this.changed();
@@ -307,15 +319,18 @@ export class Studio {
     } catch (error) {
       if (error instanceof HttpError) {
         // The provider refused the request, so nothing was generated or charged.
+        // When the account is at fault rather than the prompt, the job goes back to its place in line.
         job.requestId = error.requestId || null; job.httpStatus = error.status;
-        job.status = error.status >= 500 ? 'unknown' : 'failed';
         job.errorCode = error.code;
         const credit = error.status === 402 || /insufficient_quota|billing|balance|credit|payment/i.test(error.code + ' ' + error.message);
+        const kind = credit ? 'credit' : {401: 'auth', 403: 'permission', 429: 'limit'}[error.status] || (error.status >= 500 ? 'server' : null);
+        job.status = kind === 'server' ? 'unknown' : kind ? 'paused' : 'failed';
+        if (kind && kind !== 'server') delete job.startedAt;
         job.error = credit ? label + ' 크레딧이 부족합니다. 충전한 뒤 재개하세요.'
-          : ({401: label + ' API 키 인증에 실패했습니다.', 403: label + ' 모델 사용 권한 또는 계정 인증을 확인하세요.', 429: label + ' 요청 한도에 걸렸습니다. 잠시 후 재개하세요.'})[error.status]
+          : ({401: label + ' API 키가 거절되었습니다. 설정에서 새 키로 바꾼 뒤 재개하세요.', 403: label + ' 모델 사용 권한 또는 계정 인증을 확인하세요.', 429: label + ' 요청 한도에 걸렸습니다. 잠시 후 재개하세요.'})[error.status]
           || (error.message ? label + ': ' + error.message : label + ' API 요청이 거절되었습니다 (HTTP ' + error.status + ').');
         this.save(job);
-        if (credit || [401, 403, 429].includes(error.status) || error.status >= 500) this.pause(job.error);
+        if (kind) this.pause(job.error, kind, provider);
         return;
       }
       job.status = received ? 'saved_unindexed' : 'unknown';
@@ -324,7 +339,7 @@ export class Studio {
         : '응답을 확인하지 못했습니다. 중복 과금을 막기 위해 자동으로 다시 요청하지 않습니다.';
       if (!received && error.message) job.detail = redact(error.message);
       this.save(job);
-      if (!received) this.pause('통신이 끊겼습니다. ' + label + ' 사용량 화면을 확인한 뒤 재개하세요.');
+      if (!received) this.pause('통신이 끊겼습니다. ' + label + ' 사용량 화면을 확인한 뒤 재개하세요.', 'network', provider);
     }
   }
 
