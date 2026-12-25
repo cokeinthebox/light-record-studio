@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import sharp from 'sharp';
 import {Studio, costOf, validate, organizationCosts} from '../src/main/engine.mjs';
-import {importMarkdown, startImport, listImports} from '../src/main/imports.mjs';
+import {importMarkdown, startImport, listImports, cancelImport, continueImport} from '../src/main/imports.mjs';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const usage = {input_tokens: 186, input_tokens_details: {image_tokens: 0, text_tokens: 186}, output_tokens: 1132, output_tokens_details: {image_tokens: 1132, text_tokens: 0}, total_tokens: 1318};
@@ -142,6 +142,102 @@ test('MD 배치가 순서대로 생성된다', async () => {
     assert.deepEqual(order, ['first prompt', 'second prompt']);
     assert.equal(listImports(studio)[0].counts.completed, 2);
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
+});
+
+// The state a power cut leaves behind: one job was running, one was queued, and the batch had more to feed.
+async function crashed(root, count = 3) {
+  const md = Array.from({length: count}, (_, i) => `### ${i + 1}. 제목\nold prompt ${i + 1}\n`).join('\n');
+  const make = fetcher => new Studio({root, appRoot, fetcher, keyReader: () => 'sk-test', organize: false});
+  const before = make(() => new Promise(() => {}));
+  const batch = importMarkdown(before, {name: 'old.md', text: md, settings: validate({})});
+  startImport(before, batch.id);
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(before.jobs().filter(j => j.status === 'running').length, 1);
+  const sent = [];
+  const studio = make(async (_u, req) => { sent.push(JSON.parse(req.body).prompt); return ok(); });
+  return {studio, batch, sent};
+}
+const NEW_MD = '### 1. 새것\nbrand new prompt\n';
+
+test('비정상 종료 뒤 남은 배치를 취소하면 정지가 풀리고 새 배치가 시작된다', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-studio-'));
+  const {studio, batch, sent} = await crashed(root);
+  assert.equal(studio.blocked, true); assert.equal(studio.waiting(), 2);
+  const fresh = importMarkdown(studio, {name: 'new.md', text: NEW_MD, settings: validate({})});
+  assert.throws(() => startImport(studio, fresh.id), /앞서 멈춘 대기 작업/);
+  cancelImport(studio, batch.id);
+  assert.equal(studio.blocked, false);
+  startImport(studio, fresh.id);
+  await idle(studio);
+  assert.deepEqual(sent, ['brand new prompt']);
+});
+
+test('대기 모두 취소는 아직 대기열에 넣지 않은 배치 항목까지 취소한다', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-studio-'));
+  // the queue holds 100 at a time, so a 150-prompt batch still has prompts outside it
+  const {studio, sent} = await crashed(root, 150);
+  assert.ok(studio.jobs().length < 150);
+  assert.equal(studio.cancelWaiting(), 149);
+  assert.equal(studio.waiting(), 0); assert.equal(studio.blocked, false);
+  await new Promise(r => setTimeout(r, 50));
+  assert.deepEqual(sent, []);
+});
+
+test('대기 작업 없이 걸린 정지는 새로 요청하면 풀린다', async () => {
+  const {studio} = setup(async () => ok());
+  studio.pause();
+  const job = studio.enqueue({prompt: 'after pause'});
+  await idle(studio);
+  assert.equal(studio.get(job.id).status, 'completed');
+});
+
+test('취소된 나머지는 이어서 만들고 응답이 끊긴 항목은 따로 다시 만든다', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-studio-'));
+  // 150 prompts: some cancelled as queued jobs, some cancelled before they ever became a job
+  const {studio, batch, sent} = await crashed(root, 150);
+  cancelImport(studio, batch.id);
+  let b = listImports(studio)[0];
+  assert.equal(b.counts.cancelled, 149); assert.equal(b.counts.unknown, 1);
+  continueImport(studio, batch.id);
+  await idle(studio);
+  assert.deepEqual(sent, Array.from({length: 149}, (_, i) => `old prompt ${i + 2}`));
+  b = listImports(studio)[0];
+  assert.equal(b.counts.completed, 149); assert.equal(b.counts.unknown, 1); assert.equal(b.counts.cancelled, 0);
+  assert.throws(() => continueImport(studio, batch.id), /이어서 만들 항목이 없습니다/);
+  continueImport(studio, batch.id, {retry: true});
+  await idle(studio);
+  assert.equal(sent.at(-1), 'old prompt 1'); assert.equal(sent.length, 150);
+  assert.equal(listImports(studio)[0].counts.completed, 150);
+  assert.equal(listImports(studio)[0].phase, 'completed');
+});
+
+const galleryData = root => { const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8'); const s = html.indexOf('const DATA=') + 11; return JSON.parse(html.slice(s, html.indexOf(";\n'use strict';", s))); };
+function addGallery(root) {
+  for (const d of ['data', 'tools']) fs.mkdirSync(path.join(root, d), {recursive: true});
+  fs.writeFileSync(path.join(root, 'index.html'), `<script>const DATA=${JSON.stringify({people: [], models: [], jobs: []})};\n'use strict';</script>`);
+  fs.writeFileSync(path.join(root, 'data/gallery-data.json'), '{}'); fs.writeFileSync(path.join(root, 'tools/organize-gallery.cjs'), '');
+}
+
+test('갤러리는 배치가 끝난 뒤 한 번만 저장하고, 끊긴 실행의 이미지는 다음에 채운다', async () => {
+  const seen = [];
+  const {root, studio} = setup(async () => { seen.push(galleryData(root).jobs.length); return ok(); });
+  addGallery(root);
+  let merges = 0; const mergeAll = studio.mergeAll.bind(studio); studio.mergeAll = jobs => { merges++; return mergeAll(jobs); };
+  const batch = importMarkdown(studio, {name: 'g.md', text: '### 1. a\none\n\n### 2. b\ntwo\n\n### 3. c\nthree\n', settings: validate({})});
+  startImport(studio, batch.id);
+  await idle(studio);
+  assert.deepEqual(seen, [0, 0, 0]); assert.equal(merges, 1);
+  assert.deepEqual(galleryData(root).jobs.map(j => j.prompt), ['one', 'two', 'three']);
+  assert.ok(studio.jobs().every(j => j.gallerySyncedAt && !j.galleryPending));
+  // power cut between the last image and the gallery update, with one preview lost
+  addGallery(root);
+  fs.rmSync(path.join(root, studio.jobs().find(j => j.prompt === 'two').localPreviewPath));
+  for (const j of studio.jobs()) { j.galleryPending = true; studio.save(j); }
+  const next = new Studio({root, appRoot, fetcher: async () => ok(), keyReader: () => 'sk-test', organize: false});
+  await next.pump();
+  assert.deepEqual(galleryData(root).jobs.map(j => j.prompt), ['one', 'three']);
+  assert.match(next.jobs().find(j => j.prompt === 'two').galleryError, /미리보기/);
+  assert.equal(next.galleryPending().length, 0);
 });
 
 test('Costs API 합계와 페이지 이어받기', async () => {

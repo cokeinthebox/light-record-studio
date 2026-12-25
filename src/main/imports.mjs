@@ -45,21 +45,38 @@ function summarize(batch,jobs){
  return {...batch,items,counts,phase};
 }
 export function listImports(studio){const jobs=studio.jobs();return batches(studio.root).map(b=>summarize(b,jobs)).reverse();}
-export function startImport(studio,id){const batch=batches(studio.root).find(b=>b.id===id);if(!batch)throw Error('가져온 파일을 찾을 수 없습니다.');if(studio.blocked)throw Error('대기열 정지 원인을 확인하고 재개하세요.');batch.startRequested=true;batch.paused=false;batch.cancelled=false;save(studio.root,batch);feedImports(studio);setImmediate(()=>studio.pump());return summarize(read(path.join(base(studio.root),'batches',id+'.json'),batch),studio.jobs());}
+export function startImport(studio,id){const batch=batches(studio.root).find(b=>b.id===id);if(!batch)throw Error('가져온 파일을 찾을 수 없습니다.');studio.releaseIdleBlock();if(studio.blocked)throw Error('앞서 멈춘 대기 작업이 있습니다. 위쪽 ▶ 버튼으로 재개하거나 대기를 모두 취소한 뒤 시작하세요.');batch.startRequested=true;batch.paused=false;batch.cancelled=false;save(studio.root,batch);feedImports(studio);setImmediate(()=>studio.pump());return summarize(read(path.join(base(studio.root),'batches',id+'.json'),batch),studio.jobs());}
+// Puts the unfinished prompts of a batch back in line: cancelled ones, or with retry the ones that failed or got no answer.
+export function continueImport(studio,id,{retry=false}={}){
+ const batch=batches(studio.root).find(b=>b.id===id);if(!batch)throw Error('가져온 파일을 찾을 수 없습니다.');
+ studio.releaseIdleBlock();if(studio.blocked)throw Error('앞서 멈춘 대기 작업이 있습니다. 위쪽 ▶ 버튼으로 재개하거나 대기를 모두 취소한 뒤 시작하세요.');
+ const byId=new Map(studio.jobs().map(j=>[j.id,j]));let count=0;
+ for(const item of batch.items){const status=item.disposition==='new'?byId.get(item.jobId)?.status:item.disposition;
+  if(!(retry?item.disposition==='new'&&['failed','unknown'].includes(status):status==='cancelled'))continue;
+  delete item.jobId;delete item.disposition;if(retry)item.retry=true;count++;
+ }
+ if(!count)throw Error(retry?'다시 생성할 항목이 없습니다.':'이어서 만들 항목이 없습니다.');
+ save(studio.root,batch);return startImport(studio,id);
+}
 export function feedImports(studio){
  if(studio.blocked)return;const jobs=studio.jobs();let slots=Math.max(0,100-jobs.filter(j=>j.status==='queued').length);
  for(const batch of batches(studio.root).filter(b=>b.startRequested&&!b.cancelled)){
   let changed=false;
   for(const item of batch.items){if(item.jobId||item.disposition)continue;
-   const existing=jobs.find(j=>samePrompt(j.prompt,item.prompt)&&equal(j.settings,batch.settings));
+   const existing=!item.retry&&jobs.find(j=>j.status!=='cancelled'&&samePrompt(j.prompt,item.prompt)&&equal(j.settings,batch.settings));
    if(existing){item.jobId=existing.id;item.disposition='existing';changed=true;continue;}
    if(!slots)break;
-   const job=studio.enqueue({...batch.settings,promptId:item.catalogId,importBatchId:batch.id});item.jobId=job.id;item.disposition='new';jobs.push(job);slots--;changed=true;
+   const job=studio.enqueue({...batch.settings,promptId:item.catalogId,importBatchId:batch.id,allowDuplicate:item.retry});item.jobId=job.id;item.disposition='new';delete item.retry;jobs.push(job);slots--;changed=true;
   }
   if(batch.items.every(i=>i.jobId||i.disposition)){batch.startRequested=false;changed=true;}
   if(changed)save(studio.root,batch);
  }
 }
+// Started or interrupted batches that still have prompts not yet sent to the queue.
+const held=batch=>!batch.cancelled&&(batch.startRequested||batch.paused);
+const pendingItems=batch=>batch.items.filter(i=>!i.jobId&&!i.disposition).length;
+export const heldPrompts=studio=>batches(studio.root).filter(held).reduce((n,b)=>n+pendingItems(b),0);
+export function cancelHeldImports(studio){let n=0;for(const batch of batches(studio.root).filter(held)){n+=pendingItems(batch);cancelImport(studio,batch.id);}return n;}
 export function recoverImports(studio){for(const batch of batches(studio.root)){if(batch.startRequested){batch.startRequested=false;batch.paused=true;save(studio.root,batch);}}}
 export function resumeImports(studio){for(const batch of batches(studio.root)){if(batch.paused&&!batch.cancelled){batch.paused=false;batch.startRequested=true;save(studio.root,batch);}}}
-export function cancelImport(studio,id){const batch=batches(studio.root).find(b=>b.id===id);if(!batch)throw Error('가져온 파일을 찾을 수 없습니다.');const jobs=studio.jobs();for(const item of batch.items){if(!item.jobId){item.disposition='cancelled';continue;}const job=jobs.find(j=>j.id===item.jobId);if(item.disposition==='new'&&job&&['queued','paused'].includes(job.status))studio.cancel(job.id);}batch.startRequested=false;batch.paused=false;batch.cancelled=true;save(studio.root,batch);return summarize(batch,studio.jobs());}
+export function cancelImport(studio,id){const batch=batches(studio.root).find(b=>b.id===id);if(!batch)throw Error('가져온 파일을 찾을 수 없습니다.');const jobs=studio.jobs();for(const item of batch.items){if(!item.jobId){item.disposition='cancelled';continue;}const job=jobs.find(j=>j.id===item.jobId);if(item.disposition==='new'&&job&&['queued','paused'].includes(job.status))studio.cancel(job.id);}batch.startRequested=false;batch.paused=false;batch.cancelled=true;save(studio.root,batch);studio.releaseIdleBlock();return summarize(batch,studio.jobs());}

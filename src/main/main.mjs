@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Studio, SIZES, QUALITIES, COMPLEXITIES, FORMATS, BACKGROUNDS, PRICES, organizationCosts, atomic} from './engine.mjs';
-import {importMarkdown, startImport, listImports, cancelImport} from './imports.mjs';
+import {importMarkdown, startImport, listImports, cancelImport, continueImport} from './imports.mjs';
 import {PROVIDERS, FAL_SUGGESTED, falSearch, falModelInfo, falPricing} from './providers.mjs';
 
 const PROVIDER_LINKS = {
@@ -107,7 +107,7 @@ function snapshot() {
     configured: !!keySource(), keySource: keySource(), keyFile: settings.keyFile || null,
     storageRoot: studio.root, hasGallery: studio.hasGallery(),
     models: studio.models, modelInfo: studio.modelCatalog(), providers: providerState(), options: {sizes: SIZES, qualities: QUALITIES, complexities: COMPLEXITIES, formats: FORMATS, backgrounds: BACKGROUNDS}, prices: PRICES,
-    queue: {blocked: studio.blocked, reason: studio.blockReason, busy: studio.busy, queued: jobs.filter(j => j.status === 'queued').length, paused: jobs.filter(j => j.status === 'paused').length, running: jobs.filter(j => j.status === 'running').length},
+    queue: {blocked: studio.blocked, reason: studio.blockReason, busy: studio.busy, queued: jobs.filter(j => j.status === 'queued').length, paused: jobs.filter(j => j.status === 'paused').length, running: jobs.filter(j => j.status === 'running').length, waiting: studio.waiting(), syncing: studio.syncing},
     jobs, imports: listImports(studio), balance: balance(), version: app.getVersion(), promptCount: studio.prompts.length,
   };
 }
@@ -141,6 +141,9 @@ function startStudio() {
   fs.mkdirSync(settings.storageRoot, {recursive: true});
   studio = new Studio({root: settings.storageRoot, appRoot, keyReader: readKey, keyFor, falModels: () => settings.falModels || [], onChange: push});
   if (keySource()) studio.fetchModels().catch(() => {});
+  // Finish the gallery update of a run that was cut short.
+  const current = studio;
+  setTimeout(() => { if (studio === current) current.pump(); }, 5000);
 }
 function jobFile(id, which = 'original') {
   const job = studio.get(id);
@@ -160,7 +163,7 @@ const handlers = {
   cancel: (_e, id) => studio.cancel(id),
   hide: (_e, id) => studio.remove(id),
   pause: () => studio.pause(),
-  cancelWaiting: () => { let n = 0; for (const j of studio.jobs()) if (['queued', 'paused'].includes(j.status)) { studio.cancel(j.id); n++; } return n; },
+  cancelWaiting: () => studio.cancelWaiting(),
   resume: () => studio.resume(),
   checkModels: () => studio.fetchModels(),
   importMarkdown: (_e, input) => {
@@ -185,6 +188,11 @@ const handlers = {
     const model = listImports(studio).find(b => b.id === id)?.settings?.model;
     if (model) studio.requireKey(model); else readKey();
     const r = startImport(studio, id); push(); return r;
+  },
+  continueImport: (_e, id, options) => {
+    const model = listImports(studio).find(b => b.id === id)?.settings?.model;
+    if (model) studio.requireKey(model); else readKey();
+    const r = continueImport(studio, id, {retry: !!options?.retry}); push(); return r;
   },
   cancelImport: (_e, id) => { const r = cancelImport(studio, id); push(); return r; },
   syncGallery: (_e, id) => studio.merge(studio.get(id)),
@@ -315,7 +323,13 @@ function createWindow() {
   win.on('close', async event => {
     if (quitting) return;
     const active = studio.jobs().some(j => ['running', 'queued'].includes(j.status));
-    if (!active) return;
+    if (!active) {
+      if (!studio.syncing) return;
+      // The gallery page is being rewritten: close as soon as it is safely on disk.
+      event.preventDefault();
+      const timer = setInterval(() => { if (!studio.syncing) { clearInterval(timer); quitting = true; win.close(); } }, 300);
+      return;
+    }
     event.preventDefault();
     const answer = await dialog.showMessageBox(win, {type: 'question', title: '생성 중', message: '아직 생성 중인 이미지가 있습니다.', detail: '지금 닫으면 진행 중인 한 장의 결과를 받지 못할 수 있습니다(요금은 청구될 수 있음). 대기 작업은 다음 실행 때 일시 정지 상태로 남습니다.', buttons: ['계속 사용', '그래도 종료'], defaultId: 0, cancelId: 0});
     if (answer.response === 1) { quitting = true; win.close(); }

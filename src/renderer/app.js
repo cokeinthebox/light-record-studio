@@ -41,6 +41,14 @@ async function act(fn, ok) {
   catch (e) { toast(e.message, {error: true}); return undefined; }
 }
 
+// A stopped queue that still holds work: ask before resuming, because that work is generated (and charged) too.
+async function ensureRunning() {
+  const q = state.queue;
+  if (!q.blocked || !q.waiting) return true;
+  if (!confirm(`대기열이 정지되어 있습니다.\n${q.reason || ''}\n\n재개하면 앞서 멈춘 ${q.waiting}개도 함께 생성합니다. 재개하고 시작할까요?`)) return false;
+  return !!await act(() => S.resume());
+}
+
 // ---------------- settings form ----------------
 function currentSettings() {
   const fd = new FormData(form);
@@ -240,6 +248,7 @@ async function submit(allowDuplicate = false) {
   const prompt = $('prompt').value.trim();
   if (!prompt) { $('prompt').focus(); return toast('프롬프트를 입력하세요.', {error: true}); }
   if (!state.configured) { switchView('settings'); return toast('먼저 OpenAI API 키를 연결하세요.', {error: true}); }
+  if (!await ensureRunning()) return;
   const same = selectedPreset && selectedPreset.prompt === prompt;
   $('generate').disabled = true;
   const jobs = await act(() => S.generate({...currentSettings(), prompt, title: $('title').value.trim() || (same ? selectedPreset.title : undefined), count: count(), allowDuplicate, promptId: same ? selectedPreset.id : undefined, personNumber: same ? selectedPreset.personNumber : undefined}));
@@ -250,6 +259,7 @@ async function submit(allowDuplicate = false) {
   else toast(jobs.length > 1 ? `${jobs.length}장을 대기열에 넣었습니다.` : '생성을 시작했습니다.');
 }
 async function regenerate(job) {
+  if (!await ensureRunning()) return;
   const j = await act(() => S.regenerate(job.id), '같은 설정으로 다시 생성합니다.');
   if (j) { focusId = j.id; if ($('lightbox').open) $('lightbox').close(); switchView('create'); }
 }
@@ -273,12 +283,19 @@ function renderBatches() {
   const open = new Set([...$('batches').querySelectorAll('details[open]')].map(d => d.dataset.id));
   if (!imports.length) { $('batches').replaceChildren(h('div', {class: 'empty'}, h('strong', {}, '아직 가져온 파일이 없습니다'), 'MD 파일을 넣으면 인식한 프롬프트 수와 진행 상황이 여기에 표시됩니다.')); return; }
   $('batches').replaceChildren(...imports.map(b => {
-    const c = b.counts, done = c.completed + c.failed + c.unknown + c.skipped + c.cancelled;
+    const c = b.counts, done = c.completed + c.failed + c.unknown + c.skipped;
+    const redo = b.items.filter(i => i.disposition === 'new' && ['failed', 'unknown'].includes(i.status));
     const bar = h('div', {class: 'bar'}, h('i')); bar.firstChild.style.width = (100 * done / Math.max(1, c.total)) + '%';
     const running = b.items.find(i => i.status === 'running');
-    const note = running ? `지금 ${running.sourceNumber}번 · ${running.title}` : c.skipped === c.total ? '같은 설정의 기존 결과가 있어 새로 만들지 않았습니다.' : c.pending && !b.startRequested ? '인식 완료. 생성 시작을 누르면 이 파일에 저장된 설정으로 진행합니다.' : b.phase === 'completed' ? '모든 항목을 처리했습니다.' : b.phase === 'paused' ? '대기열을 재개하면 이어서 만듭니다.' : '';
+    const note = running ? `지금 ${running.sourceNumber}번 · ${running.title}` : c.skipped === c.total ? '같은 설정의 기존 결과가 있어 새로 만들지 않았습니다.' : c.pending && !b.startRequested ? '인식 완료. 생성 시작을 누르면 이 파일에 저장된 설정으로 진행합니다.' : b.phase === 'completed' ? '모든 항목을 처리했습니다.' : b.phase === 'paused' ? '대기열을 재개하면 이어서 만듭니다.' : c.cancelled ? `취소된 ${c.cancelled}개가 남아 있습니다.` : '';
     const actions = [];
-    if (c.pending && !b.startRequested && !b.cancelled) actions.push(h('button', {class: 'primary sm', disabled: !state.configured, onclick: () => act(() => S.startImport(b.id), '생성을 시작했습니다.')}, '생성 시작 · 약 ' + usd(estimateFor(b.settings) * c.pending)));
+    if (c.pending && !b.startRequested && !b.cancelled) actions.push(h('button', {class: 'primary sm', disabled: !state.configured, onclick: async () => { if (await ensureRunning()) act(() => S.startImport(b.id), '생성을 시작했습니다.'); }}, '생성 시작 · 약 ' + usd(estimateFor(b.settings) * c.pending)));
+    if (c.cancelled) actions.push(h('button', {class: 'primary sm', disabled: !state.configured, onclick: async () => { if (await ensureRunning()) act(() => S.continueImport(b.id), `남은 ${c.cancelled}개를 이어서 만듭니다.`); }}, `남은 ${c.cancelled}개 이어서 만들기 · 약 ` + usd(estimateFor(b.settings) * c.cancelled)));
+    if (redo.length) actions.push(h('button', {class: 'ghost sm', disabled: !state.configured, title: redo.slice(0, 20).map(i => i.sourceNumber + '번 ' + (STATUS[i.status] || i.status)).join(', '), onclick: async () => {
+      const unsure = redo.filter(i => i.status === 'unknown').length;
+      if (!confirm(`${redo.length}개를 다시 생성할까요? 약 ${usd(estimateFor(b.settings) * redo.length)}` + (unsure ? `\n\n이 중 ${unsure}개는 응답을 받지 못한 항목이라 이전 요청의 요금이 이미 청구됐을 수 있습니다. 다시 만들면 새로 청구됩니다.` : ''))) return;
+      if (await ensureRunning()) act(() => S.continueImport(b.id, {retry: true}), `${redo.length}개를 다시 생성합니다.`);
+    }}, `실패·확인 필요 ${redo.length}개 다시 생성`));
     if (c.queued || c.pending || c.paused) actions.push(h('button', {class: 'ghost sm', onclick: () => act(() => S.cancelImport(b.id), '대기 작업을 취소했습니다. 진행 중인 한 장은 끝까지 만듭니다.')}, '대기 취소'));
     actions.push(h('button', {class: 'ghost sm', onclick: () => { libFilterIds = new Set(b.items.map(i => i.jobId).filter(Boolean)); libFilterName = b.name; switchView('library'); }}, '결과 보기'));
     const thumbs = b.items.filter(i => i.preview).slice(-8);
@@ -286,7 +303,7 @@ function renderBatches() {
       h('div', {class: 'batch-items'}, ...b.items.slice(0, 300).map(i => h('div', {}, h('span', {class: 'num'}, i.sourceNumber), h('span', {}, i.title), h('span', {}, STATUS[i.status] || i.status)))));
     return h('article', {class: 'batch'},
       h('div', {class: 'batch-top'}, h('h3', {title: b.name}, b.name), h('span', {class: 'badge ' + b.phase}, PHASE[b.phase] || b.phase)),
-      h('div', {class: 'batch-stats'}, ...[['인식', c.total], ['완료', c.completed], ['생성 중', c.running], ['대기', c.queued + c.pending + c.paused], ['기존', c.skipped], ['실패', c.failed + c.unknown]].map(([l, v]) => h('span', {}, h('b', {}, v), l))),
+      h('div', {class: 'batch-stats'}, ...[['인식', c.total], ['완료', c.completed], ['생성 중', c.running], ['대기', c.queued + c.pending + c.paused], ['기존', c.skipped], ['실패', c.failed + c.unknown], ...(c.cancelled ? [['취소', c.cancelled]] : [])].map(([l, v]) => h('span', {}, h('b', {}, v), l))),
       bar,
       thumbs.length ? h('div', {class: 'mini-thumbs'}, ...thumbs.map(i => h('img', {src: media(i.preview), alt: i.title, loading: 'lazy'}))) : null,
       h('div', {class: 'batch-foot'}, h('p', {class: 'batch-note'}, note, ' ', h('span', {class: 'dim'}, '· ' + [modelName(b.settings.model), b.settings.quality, b.settings.size].filter(Boolean).join(' '))), ...actions),
@@ -304,13 +321,14 @@ async function importFiles(files) {
   if (importing) return toast('앞서 넣은 파일을 읽는 중입니다.');
   importing = true; switchView('batch');
   try {
+    const auto = $('auto-generate').checked && await ensureRunning();
     for (const file of files) {
       if (!/\.(md|markdown)$/i.test(file.name)) throw Error('MD 파일만 넣을 수 있습니다.');
       const text = typeof file.text === 'function' ? await file.text() : file.text;
-      const r = await S.importMarkdown({...currentSettings(), name: file.name, text, autoGenerate: $('auto-generate').checked});
+      const r = await S.importMarkdown({...currentSettings(), name: file.name, text, autoGenerate: auto});
       if (r.startError) toast(`${r.name} · ${r.counts.total}개 인식. ${r.startError}`, {error: true});
       else if (r.duplicate) toast('이미 가져온 파일입니다. 기존 진행 상황을 보여드립니다.');
-      else toast(`${r.name} · ${r.counts.total}개 인식` + ($('auto-generate').checked ? ' · 순서대로 생성을 시작했습니다.' : ' · 생성 시작을 눌러주세요.'));
+      else toast(`${r.name} · ${r.counts.total}개 인식` + (auto ? ' · 순서대로 생성을 시작했습니다.' : ' · 생성 시작을 눌러주세요.'));
     }
   } catch (e) { toast(e.message, {error: true}); }
   finally { importing = false; }
@@ -441,11 +459,11 @@ function togglePopover(force) {
 // ---------------- queue chip ----------------
 function renderQueue() {
   const q = state.queue, chip = $('queue-chip');
-  const show = q.running || q.queued || q.paused || q.blocked;
+  const show = q.running || q.queued || q.paused || q.blocked || q.syncing;
   chip.hidden = !show;
   if (!show) return;
   chip.classList.toggle('paused', q.blocked);
-  $('queue-text').textContent = q.blocked ? `정지됨 · 대기 ${q.queued + q.paused}` : `생성 중 ${q.running} · 대기 ${q.queued}`;
+  $('queue-text').textContent = q.syncing && !q.blocked ? `갤러리 저장 중 · ${q.syncing}장` : q.blocked ? `정지됨 · 대기 ${q.waiting}` : `생성 중 ${q.running} · 대기 ${q.waiting}`;
   chip.title = q.reason || '';
   $('queue-toggle').replaceChildren(icon(q.blocked ? 'play' : 'pause'));
   $('queue-toggle').title = q.blocked ? '대기열 재개' : '대기열 정지 (진행 중인 한 장은 완료)';
@@ -475,7 +493,7 @@ function renderSettings() {
   $('key-status').className = 'status-line ' + (state.configured ? 'ok' : 'bad');
   $('settings-badge').hidden = state.configured;
   $('storage-path').textContent = state.storageRoot;
-  $('gallery-status').textContent = state.hasGallery ? '기존 누적 갤러리(index.html)를 찾았습니다. 완료 이미지를 자동으로 병합합니다.' : '일반 저장 폴더입니다. images/originals 와 thumbs 에 저장합니다.';
+  $('gallery-status').textContent = state.hasGallery ? '기존 누적 갤러리(index.html)를 찾았습니다. 생성이 모두 끝나면 완료 이미지를 한 번에 병합합니다.' : '일반 저장 폴더입니다. images/originals 와 thumbs 에 저장합니다.';
   const b = state.balance;
   $('balance-status').textContent = b.baseline ? `현재 기준: ${usd(b.baseline.amount, 2)} (${when(b.baseline.at)}) · 이후 사용 ${usd(b.sinceUsd)} · 남은 추정 ${usd(displayRemaining(), 2)}` : '아직 기준 잔액이 없습니다.';
   if (document.activeElement !== $('low-input')) $('low-input').value = b.lowThreshold;
@@ -567,7 +585,7 @@ $('lightbox').addEventListener('click', e => { if (e.target === $('lightbox')) $
 $('balance-pill').addEventListener('click', e => { e.stopPropagation(); togglePopover(); });
 document.addEventListener('click', e => { if (!$('balance-pop').hidden && !$('balance-pop').contains(e.target)) togglePopover(false); });
 $('queue-toggle').addEventListener('click', () => state.queue.blocked ? act(() => S.resume(), '대기열을 재개했습니다.') : act(() => S.pause(), '대기열을 정지했습니다. 진행 중인 한 장은 완료됩니다.'));
-$('queue-text').addEventListener('click', () => toast(state.queue.reason || '대기열이 동작 중입니다.', {action: state.queue.queued + state.queue.paused ? {label: '대기 모두 취소', run: () => confirm(`대기 중인 ${state.queue.queued + state.queue.paused}개 작업을 취소할까요? 진행 중인 한 장은 끝까지 만듭니다.`) && act(() => S.cancelWaiting(), n => n + '개 대기 작업을 취소했습니다.')} : null}));
+$('queue-text').addEventListener('click', () => toast(state.queue.reason || '대기열이 동작 중입니다.', {action: state.queue.waiting ? {label: '대기 모두 취소', run: () => confirm(`대기 중인 ${state.queue.waiting}개 작업을 취소할까요? 진행 중인 한 장은 끝까지 만듭니다.`) && act(() => S.cancelWaiting(), n => n + '개 대기 작업을 취소했습니다.')} : null}));
 
 $('key-form').addEventListener('submit', async e => { e.preventDefault(); if (await act(() => S.setApiKey($('key-input').value), 'API 키를 확인하고 저장했습니다.')) $('key-input').value = ''; });
 $('key-file').addEventListener('click', () => act(() => S.chooseKeyFile(), r => r?.cancelled ? '' : '키 파일을 연결했습니다.'));

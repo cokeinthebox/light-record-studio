@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
 import sharp from 'sharp';
-import {importedPrompts, feedImports, recoverImports, resumeImports} from './imports.mjs';
+import {importedPrompts, feedImports, recoverImports, resumeImports, heldPrompts, cancelHeldImports} from './imports.mjs';
 import {OPENAI_API, OPENAI_INFO, OPENAI_DEFAULT, OPENAI_PATTERN, GEMINI_MODELS, PROVIDERS, ADAPTERS, HttpError, providerOf, modelSlug, capsOf, geminiResolution, redact} from './providers.mjs';
 
 export const API = OPENAI_API;
@@ -107,6 +107,7 @@ export class Studio {
     this.busy = false;
     this.blocked = false;
     this.blockReason = null;
+    this.syncing = 0;
     this.cache = new Map();
     for (const file of fs.readdirSync(this.dir)) {
       if (!/^[\w-]+\.json$/.test(file)) continue;
@@ -178,7 +179,16 @@ export class Studio {
   get models() { return this.modelCatalog().map(m => m.id); }
   validate(input) { return validate(input, this.models, id => this.falInfo(id)); }
 
+  // Work a stopped queue is holding back: paused or queued jobs plus batch prompts not queued yet.
+  waiting() { return this.jobs().filter(j => ['queued', 'paused'].includes(j.status)).length + heldPrompts(this); }
+  // A stop only protects waiting work. With nothing left waiting, a new request may start on its own.
+  releaseIdleBlock() {
+    if (!this.blocked || this.waiting()) return;
+    this.blocked = false; this.blockReason = null; this.changed();
+  }
+
   enqueue(input) {
+    this.releaseIdleBlock();
     if (this.blocked) throw Error(this.blockReason || '대기열이 정지되어 있습니다. 재개한 뒤 다시 시도하세요.');
     const settings = this.validate(input);
     this.requireKey(settings.model);
@@ -212,7 +222,16 @@ export class Studio {
     return jobs;
   }
 
-  cancel(id) { const j = this.get(id); if (!['queued', 'paused'].includes(j.status)) throw Error('아직 요청하지 않은 대기 작업만 취소할 수 있습니다.'); j.status = 'cancelled'; this.save(j); return j; }
+  cancel(id) { const j = this.get(id); if (!['queued', 'paused'].includes(j.status)) throw Error('아직 요청하지 않은 대기 작업만 취소할 수 있습니다.'); j.status = 'cancelled'; this.save(j); this.releaseIdleBlock(); return j; }
+  // Cancels everything not requested yet, including batch prompts that would refill the queue.
+  cancelWaiting() {
+    const waiting = j => ['queued', 'paused'].includes(j.status);
+    const total = this.waiting();
+    cancelHeldImports(this);
+    for (const j of this.jobs().filter(waiting)) this.cancel(j.id);
+    this.releaseIdleBlock();
+    return total;
+  }
   pause(reason) {
     this.blocked = true; this.blockReason = reason || '사용자가 대기열을 정지했습니다.';
     for (const j of this.jobs().filter(j => j.status === 'queued')) { j.status = 'paused'; this.save(j); }
@@ -233,11 +252,16 @@ export class Studio {
   }
 
   async pump() {
-    if (this.busy || this.blocked) return;
+    if (this.busy || (this.blocked && !this.galleryPending().length)) return;
     this.busy = true; this.changed();
     try {
-      let job; feedImports(this);
-      while (!this.blocked && (job = this.jobs().filter(j => j.status === 'queued').at(-1))) { await this.run(job); feedImports(this); }
+      let job;
+      const next = () => !this.blocked && (job = this.jobs().filter(j => j.status === 'queued').at(-1));
+      do {
+        feedImports(this);
+        while (next()) { await this.run(job); feedImports(this); }
+        await this.flushGallery();
+      } while (next());
     } finally { this.busy = false; this.changed(); }
   }
 
@@ -277,10 +301,9 @@ export class Studio {
       job.localPreviewPath = 'thumbs/' + model + '/' + job.id + '.jpg';
       fs.mkdirSync(path.dirname(path.join(this.root, job.localPreviewPath)), {recursive: true});
       await sharp(bytes).resize({width: 640, height: 960, fit: 'inside', withoutEnlargement: true}).flatten({background: '#111114'}).jpeg({quality: 84}).toFile(path.join(this.root, job.localPreviewPath));
+      // The gallery page is one large file, so it is updated once when the queue empties (see flushGallery).
+      if (this.hasGallery()) job.galleryPending = true;
       job.status = 'completed'; job.finishedAt = now(); this.save(job);
-      if (this.hasGallery()) {
-        try { await this.merge(job); } catch { job.galleryError = '이미지는 저장했지만 기존 갤러리 병합에 실패했습니다. 보관함에서 다시 병합하세요.'; this.save(job); }
-      }
     } catch (error) {
       if (error instanceof HttpError) {
         // The provider refused the request, so nothing was generated or charged.
@@ -305,11 +328,27 @@ export class Studio {
     }
   }
 
-  async merge(job) {
-    if (job.status !== 'completed') throw Error('완료한 작업만 병합할 수 있습니다.');
+  galleryPending() { return this.jobs().filter(j => j.galleryPending && j.status === 'completed').reverse(); }
+  // Adds every finished image the gallery does not have yet. The mark is saved with each job,
+  // so images from a run that was cut short are added after the next start.
+  async flushGallery() {
+    const jobs = this.galleryPending();
+    if (!jobs.length || !this.hasGallery()) return;
+    this.syncing = jobs.length; this.changed();
+    try { await this.mergeAll(jobs); } catch {
+      for (const job of jobs) if (job.galleryPending) { job.galleryError = '이미지는 저장했지만 기존 갤러리 병합에 실패했습니다. 다음 생성이 끝나면 다시 시도합니다.'; this.save(job); }
+    } finally { this.syncing = 0; this.changed(); }
+  }
+
+  async merge(job) { await this.mergeAll([job]); return job; }
+
+  async mergeAll(jobs) {
+    if (jobs.some(job => job.status !== 'completed')) throw Error('완료한 작업만 병합할 수 있습니다.');
     if (!this.hasGallery()) throw Error('저장 위치에 기존 갤러리(index.html, data/gallery-data.json)가 없습니다.');
     const lock = path.join(this.root, 'data/openai-gallery.lock');
     let fd;
+    // A lock this old was left by a run that was cut off.
+    try { if (Date.now() - fs.statSync(lock).mtimeMs > 10 * 60 * 1000) fs.rmSync(lock, {force: true}); } catch {}
     try { fd = fs.openSync(lock, 'wx'); } catch { throw Error('다른 병합이 진행 중입니다. 잠시 후 다시 시도하세요.'); }
     try {
       const file = path.join(this.root, 'index.html');
@@ -318,7 +357,18 @@ export class Studio {
       const end = html.indexOf(";\n'use strict';", start);
       if (start < 11 || end < start) throw Error('갤러리 DATA를 찾지 못했습니다.');
       const data = JSON.parse(html.slice(start, end));
-      if (!data.jobs.some(j => j.assetKey === 'openai-api-' + job.id)) {
+      const known = new Set(data.jobs.map(j => j.assetKey));
+      const missing = jobs.filter(job => !known.has('openai-api-' + job.id));
+      const added = [], broken = new Set();
+      for (const job of missing) {
+        let preview;
+        try { preview = (await sharp(path.join(this.root, job.localPreviewPath)).resize({width: 384, height: 512, fit: 'inside'}).jpeg({quality: 82}).toBuffer()).toString('base64'); } catch {
+          // One unreadable preview must not keep the others out of the gallery.
+          broken.add(job); delete job.galleryPending;
+          job.galleryError = '미리보기 파일을 읽지 못해 갤러리에 넣지 못했습니다.'; this.save(job);
+          continue;
+        }
+        added.push(job);
         let person = data.people.find(p => p.number === job.personNumber) || data.people.find(p => String(p.prompt).trim() === job.prompt);
         if (!person) {
           person = {number: Math.max(0, ...data.people.map(p => p.number)) + 1, name: job.title, handle: 'openai_' + job.id.slice(0, 8), prompt: job.prompt, sourceBatch: job.importBatchId ? 'markdownImport' : 'openaiLocalStudio', sourceNumber: job.sourceNumber || job.promptId, sourceFile: job.sourceFile, categoryKey: 'real-human', categoryLabel: 'Real Human', availableModelKeys: []};
@@ -328,10 +378,12 @@ export class Studio {
         const modelKey = modelSlug(job.settings.model);
         if (!data.models.some(m => m.key === modelKey)) data.models.push({key: modelKey, label: job.settings.model, displayName: job.settings.model + ' · ' + (job.producer || 'OpenAI API')});
         person.availableModelKeys = [...new Set([...(person.availableModelKeys || []), modelKey])];
-        const preview = (await sharp(path.join(this.root, job.localPreviewPath)).resize({width: 384, height: 512, fit: 'inside'}).jpeg({quality: 82}).toBuffer()).toString('base64');
         data.embeddedImages ||= {};
         data.embeddedImages['openai-api-' + job.id] = 'data:image/jpeg;base64,' + preview;
         data.jobs.push({number: person.number, modelKey, assetKey: 'openai-api-' + job.id, generationId: job.id, producer: job.producer || 'OpenAI API', generationMode: 'text-to-image', prompt: job.prompt, settings: job.settings, actualSettings: job.actualSettings, status: 'completed', saved: true, localImagePath: job.localImagePath, localPreviewPath: job.localPreviewPath, localFileRole: 'generation_original', originalUrl: job.originalUrl, width: job.width, height: job.height, format: job.format, requestId: job.requestId, usage: job.usage, createdAt: job.createdAt});
+      }
+      if (broken.size === jobs.length) throw Error('미리보기 파일을 읽지 못해 갤러리에 넣지 못했습니다.');
+      if (added.length) {
         data.updatedAt = now();
         fs.mkdirSync(path.dirname(this.galleryBackupPath), {recursive: true});
         if (!fs.existsSync(this.galleryBackupPath)) fs.copyFileSync(file, this.galleryBackupPath, fs.constants.COPYFILE_EXCL);
@@ -340,8 +392,7 @@ export class Studio {
       if (this.organize) {
         await new Promise((resolve, reject) => execFile(process.execPath, [path.join(this.root, 'tools/organize-gallery.cjs')], {cwd: this.root, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: {...process.env, ELECTRON_RUN_AS_NODE: '1'}}, error => error ? reject(error) : resolve()));
       }
-      delete job.galleryError; job.gallerySyncedAt = now(); this.save(job);
-      return job;
+      for (const job of jobs.filter(j => !broken.has(j))) { delete job.galleryError; delete job.galleryPending; job.gallerySyncedAt = now(); this.save(job); }
     } finally { fs.closeSync(fd); fs.rmSync(lock, {force: true}); }
   }
 
